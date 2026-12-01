@@ -56,7 +56,7 @@ def test_every_curve_is_drawn_but_only_twenty_rank_labels_are_printed(monkeypatc
         labels.append(str(text))
         return text_method(self, xy, text, *args, **kwargs)
     def line_spy(self, xy, *args, **kwargs):
-        if kwargs.get('width') == 3:
+        if kwargs.get('joint') == 'curve':
             line_colors.add(kwargs.get('fill'))
         return line_method(self, xy, *args, **kwargs)
     monkeypatch.setattr(ImageDraw.ImageDraw, 'text', text_spy)

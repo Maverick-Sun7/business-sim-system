@@ -124,9 +124,9 @@ def build_wealth_jpg(records, team_order, title='Business Simulation', total_rou
     for _, points, color in reversed(series):
         coords = [xy(r, v) for r, v in points]
         if len(coords) > 1:
-            draw.line(coords, fill=color, width=3, joint='curve')
+            draw.line(coords, fill=color, width=7, joint='curve')
         for x, y in coords:
-            draw.ellipse((x-6, y-6, x+6, y+6), fill=color)
+            draw.ellipse((x-9, y-9, x+9, y+9), fill=color)
 
     draw.rectangle((legend_x-15, legend_y-12, legend_x+legend_width+12, legend_y+len(legend_entries)*row_height+4),
                    fill='#fffefb', outline='#cececa', width=2)
