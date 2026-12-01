@@ -1,0 +1,54 @@
+{
+  "name": "3人2000场",
+  "version": 1,
+  "settings": {
+    "initial_cash": 15000000,
+    "component_workers": 3,
+    "component_hours": 2,
+    "product_engineers": 1,
+    "product_hours": 4,
+    "components_per_product": 2,
+    "salary_min": 1000,
+    "salary_max": 10000,
+    "salary_change_limit": 1000,
+    "price_min": 320,
+    "price_max": 2000,
+    "agent_add_cost": 200000,
+    "agent_remove_cost": 100000,
+    "max_agent_add_per_city_round": 3,
+    "report_cost": 100000,
+    "transport_cost": 0,
+    "worker_training_cost": 0,
+    "engineer_training_cost": 0,
+    "research_25": 1500000,
+    "research_75": 6000000,
+    "research_buffer": 150000,
+    "research_probability_cap": 0.43,
+    "research_hidden_threshold_multiplier": 1.3333333333333333,
+    "test_patent_repeat_boost": 2.0,
+    "patent_factor": 0.7,
+    "market_growth": 1.1,
+    "tax_rate": 0.2,
+    "loan_asset_threshold": 15000000,
+    "global_max_loan": 10000000,
+    "qi_safe_multiplier": 1.1,
+    "cpi_ma_large_threshold": 1300,
+    "cpi_price_power": 8
+  },
+  "markets": [
+    {
+      "city": "深圳", "home_enabled": 1, "max_loan": 2400000, "min_loan": 0,
+      "interest_rate": 0.02, "worker_initial_salary": 3000, "engineer_initial_salary": 6300,
+      "component_material": 27, "product_material": 120, "component_storage": 6, "product_storage": 24,
+      "population": 1500000, "penetration": 0.02, "initial_avg_price": 840, "max_price": 2000,
+      "transport_cost": 0, "worker_training_cost": 0, "engineer_training_cost": 0
+    },
+    {
+      "city": "苏州", "home_enabled": 1, "max_loan": 1500000, "min_loan": 0,
+      "interest_rate": 0.023, "worker_initial_salary": 2900, "engineer_initial_salary": 5600,
+      "component_material": 25, "product_material": 105, "component_storage": 5, "product_storage": 22,
+      "population": 6000000, "penetration": 0.013, "initial_avg_price": 710, "max_price": 2000,
+      "transport_cost": 0, "worker_training_cost": 0, "engineer_training_cost": 0
+    }
+  ]
+}

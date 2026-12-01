@@ -179,26 +179,29 @@ def save_kds_preset(conn: sqlite3.Connection, name: str, payload: Any = None) ->
 
 
 def _seed_kds_presets(conn: sqlite3.Connection) -> None:
-    bundled = Path(__file__).with_name("kds_presets") / "obos25.json"
-    if bundled.is_file() and not one(conn, "SELECT 1 FROM kds_presets WHERE name=?", (OBOS_PRESET_NAME,)):
-        save_kds_preset(conn, OBOS_PRESET_NAME, json.loads(bundled.read_text(encoding="utf-8")))
-
     # Identify the current small-field sheet from its public values, but save exclusively
-    # from the real database. Don't mislabel a fresh database or an older backup.
-    if one(conn, "SELECT 1 FROM kds_presets WHERE name=?", (SMALL_FIELD_PRESET_NAME,)):
-        return
+    # from the real database before loading the bundled fallback.
     snapshot = kds_snapshot(conn)
     observed = [(r["city"], r["population"], r["initial_avg_price"], r["max_loan"]) for r in snapshot["markets"]]
     formula_and_prices = ("component_workers", "component_hours", "product_engineers", "product_hours",
                           "components_per_product", "price_min", "price_max")
     if (observed == [("深圳", 1_500_000, 840, 2_400_000), ("苏州", 6_000_000, 710, 1_500_000)]
-            and tuple(snapshot["settings"][key] for key in formula_and_prices) == (3, 2, 1, 4, 2, 320, 2_000)):
+            and tuple(snapshot["settings"][key] for key in formula_and_prices) == (3, 2, 1, 4, 2, 320, 2_000)
+            and not one(conn, "SELECT 1 FROM kds_presets WHERE name=?", (SMALL_FIELD_PRESET_NAME,))):
         # Preserve the exact saved snapshot, even if a legacy editor accepted a
         # parameter that must be corrected before the preset can be applied.
         conn.execute(
             "INSERT INTO kds_presets(name,payload_json,created_at) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING",
             (SMALL_FIELD_PRESET_NAME, json.dumps(snapshot, ensure_ascii=False), now_iso()),
         )
+
+    # Seed new sheets into existing installations too. Never change an existing
+    # saved preset or the active match when upgrading the bundled library.
+    for bundled in sorted(Path(__file__).with_name("kds_presets").glob("*.json")):
+        payload = json.loads(bundled.read_text(encoding="utf-8"))
+        name = payload["name"]
+        if not one(conn, "SELECT 1 FROM kds_presets WHERE name=?", (name,)):
+            save_kds_preset(conn, name, payload)
 
 
 def apply_kds_preset(conn: sqlite3.Connection, name: str) -> None:

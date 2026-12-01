@@ -16,7 +16,8 @@ def database(tmp_path):
 
 def test_preset_roundtrip_only_updates_kds(database):
     with db.connect() as conn:
-        assert [row[0] for row in db.all_rows(conn, "SELECT name FROM kds_presets")] == ["25人OBOS"]
+        assert {"25人OBOS", "3人2000场", "2024 Allstar（免培训与运输费）"} <= {
+            row[0] for row in db.all_rows(conn, "SELECT name FROM kds_presets")}
         payload = db.kds_snapshot(conn)
         payload["settings"].update(initial_cash=18_000_000, cpi_price_power=12)
         payload["markets"] = [r for r in payload["markets"] if r["city"] in {"广州", "深圳"}]
