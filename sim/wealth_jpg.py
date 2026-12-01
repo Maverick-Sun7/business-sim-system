@@ -43,7 +43,7 @@ def build_wealth_jpg(records, team_order, title='Business Simulation', total_rou
     series = wealth_series(records, team_order)
     width, height = 3200, 1800
     top, bottom = 145, 1595
-    left, right = 280, 2340
+    left = 280
     img = Image.new('RGB', (width, height), 'white')
     draw = ImageDraw.Draw(img)
     small = ImageFont.truetype(str(FONT), 28)
@@ -57,6 +57,17 @@ def build_wealth_jpg(records, team_order, title='Business Simulation', total_rou
         while text and draw.textlength(text + '…', font=face) > maximum:
             text = text[:-1]
         return text + '…', face
+
+    legend_entries = []
+    for team, points, color in series[:20]:
+        label, face = fitted(team, 360, 28)
+        legend_entries.append((label, face, f'¥ {points[-1][1]:,.0f}', color))
+    name_width = max(draw.textlength(label, font=face) for label, face, _, _ in legend_entries)
+    amount_width = max(draw.textlength(amount, font=small) for _, _, amount, _ in legend_entries)
+    # Fit the two columns to their actual text, with only a small gutter.
+    legend_width = math.ceil(42 + name_width + 24 + amount_width)
+    legend_x, legend_y, row_height = width - 50 - legend_width, 175, 46
+    right = legend_x - 40
 
     title = ' '.join(str(title).split())[:120] or 'Business Simulation'
     prefix = 'Chart for Simulation:  '
@@ -117,15 +128,10 @@ def build_wealth_jpg(records, team_order, title='Business Simulation', total_rou
         for x, y in coords:
             draw.ellipse((x-6, y-6, x+6, y+6), fill=color)
 
-    legend_series = series[:20]
-    legend_x, legend_y, legend_width, row_height = 2380, 175, 770, 46
-    draw.rectangle((legend_x-15, legend_y-12, legend_x+legend_width+12, legend_y+len(legend_series)*row_height+4),
+    draw.rectangle((legend_x-15, legend_y-12, legend_x+legend_width+12, legend_y+len(legend_entries)*row_height+4),
                    fill='#fffefb', outline='#cececa', width=2)
-    for index, (team, points, color) in enumerate(legend_series):
+    for index, (label, face, amount, color) in enumerate(legend_entries):
         x, y = legend_x, legend_y + index * row_height
-        amount = f'¥ {points[-1][1]:,.0f}'
-        amount_width = draw.textlength(amount, font=small)
-        label, face = fitted(team, legend_width - amount_width - 85, 28)
         draw.rectangle((x-1, y+8, x+27, y+36), fill='white', outline='#c5c8c3', width=2)
         draw.rectangle((x+3, y+12, x+23, y+32), fill=color)
         code, separator, name = label.partition(' · ')
