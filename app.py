@@ -1211,6 +1211,7 @@ def render_player_overview(company: sqlite3.Row, animate_reveal: bool = False) -
                 columns={"round_no": "轮次", "net_assets": "净资产"}
             )
             st.line_chart(wealth_frame.set_index("轮次"), y="净资产", y_label="净资产")
+        render_personal_fortune(company)
 
 
 def decision_helper(conn: sqlite3.Connection, company: sqlite3.Row, round_no: int) -> dict[str, Any]:
@@ -1995,6 +1996,42 @@ def render_reports(company: sqlite3.Row | None, admin: bool = False) -> None:
             return
         round_no = st.selectbox("轮次", [int(row["round_no"]) for row in rounds])
         render_report_detail(conn, int(selected_company["id"]), int(round_no), admin)
+    render_personal_fortune(selected_company, admin=admin, context="report")
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def wealth_jpg_bytes(records, team_order, title, total_rounds):
+    from sim.wealth_jpg import build_wealth_jpg
+    return build_wealth_jpg(records, team_order, title, total_rounds)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def fortune_jpg_bytes(records, team, company_name, rank, title):
+    from sim.fortune_jpg import build_fortune_jpg
+    return build_fortune_jpg(records, team, company_name, rank, title)
+
+
+def render_personal_fortune(company, *, admin=False, context="overview", title="Business Simulation") -> None:
+    with connect() as conn:
+        rows = wealth_result_rows(conn, through_round=None if admin else player_visible_round(conn),
+                                  company_id=int(company["id"]))
+        if not rows:
+            return
+        initial_cash = float(get_setting(conn, "initial_cash", 6_500_000.0))
+        latest_round = max(int(row["round_no"]) for row in rows)
+        standing = next((row for row in rank_rows(conn, latest_round)
+                         if int(row["id"]) == int(company["id"])), None)
+    if standing is None:
+        return
+    team = f"{company['code']} · {company['name']}"
+    records = [{"队伍": team, "轮次": int(row["round_no"]), "净资产": float(row["net_assets"])} for row in rows]
+    records.insert(0, {"队伍": team, "轮次": 0, "净资产": initial_cash})
+    st.download_button(
+        "下载个人财富海报 JPG",
+        fortune_jpg_bytes(records, team, str(company["name"]), int(standing["rank"]), title),
+        file_name=f"Fortune_Board_{company['id']}_Round_{latest_round}.jpg", mime="image/jpeg",
+        key=f"fortune_jpg_{context}_{company['id']}", use_container_width=True,
+    )
 
 
 def render_wealth(company: sqlite3.Row | None, admin: bool = False) -> None:
@@ -2004,6 +2041,7 @@ def render_wealth(company: sqlite3.Row | None, admin: bool = False) -> None:
                                   company_id=None if admin or company is None else int(company["id"]))
         companies = all_rows(conn, "SELECT id,code,name FROM companies ORDER BY id")
         initial_cash = float(get_setting(conn, "initial_cash", 6_500_000.0))
+        total_rounds = int(get_setting(conn, "total_rounds", 5, int))
     if not rows:
         st.info("暂无已结算数据。")
         return
@@ -2028,7 +2066,22 @@ def render_wealth(company: sqlite3.Row | None, admin: bool = False) -> None:
         .properties(height=520, title="Chart for Simulation")
     )
     st.altair_chart(chart, use_container_width=True)
+    export_title = st.text_input("图片比赛标题", value="Business Simulation", max_chars=100, key="wealth_jpg_title")
+    st.caption("JPG 绘制全部队伍的各轮曲线，右侧排名按最新净资产仅列前 20 队。")
+    st.download_button(
+        "下载财富曲线 JPG",
+        wealth_jpg_bytes(records, team_order, export_title, total_rounds),
+        file_name=f"Wealth_Curve_Round_{max_round}.jpg", mime="image/jpeg",
+        key="wealth_jpg_download", use_container_width=True,
+    )
     st.dataframe(latest[["队伍", "轮次", "净资产"]], hide_index=True, use_container_width=True, column_config={"净资产": st.column_config.NumberColumn(format="¥ %.0f")})
+    if admin:
+        with st.expander("个人财富海报", expanded=False):
+            by_id = {int(item["id"]): item for item in companies if int(item["id"]) in present_ids}
+            selected_id = st.selectbox("海报队伍", list(by_id),
+                                       format_func=lambda cid: f"{by_id[cid]['code']} · {by_id[cid]['name']}",
+                                       key="fortune_company")
+            render_personal_fortune(by_id[selected_id], admin=True, context="wealth", title=export_title)
 
 
 def render_player_kds(company: sqlite3.Row) -> None:
