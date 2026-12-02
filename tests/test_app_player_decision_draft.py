@@ -40,6 +40,31 @@ class PlayerDecisionDraftAppTest(unittest.TestCase):
             )
         self.app_path = str(Path(__file__).resolve().parents[1] / "app.py")
 
+    def test_opening_loan_widget_accepts_full_home_kds_amount(self) -> None:
+        # Reproduce the live report: 6.5m assets, 15m threshold, Wuhan 2.3m.
+        # Test the rendered input and saved decision, not only the engine helper.
+        with self.db.connect() as conn:
+            self.db.set_setting(conn, "loan_asset_threshold", 15_000_000)
+            conn.execute("UPDATE companies SET home_city='武汉',cash=6500000,debt=0 WHERE id=?", (self.company_id,))
+            conn.execute("UPDATE market_config SET max_loan=2300000,min_loan=0 WHERE city='武汉'")
+        for round_no in (-1, 1):
+            with self.subTest(round_no=round_no):
+                with self.db.connect() as conn:
+                    conn.execute("DELETE FROM rounds")
+                    conn.execute("INSERT INTO rounds(round_no,status,starts_at) VALUES(?,'open',?)", (round_no, self.db.now_iso()))
+                app = AppTest.from_file(self.app_path, default_timeout=30)
+                app.session_state["auth"] = {"role": "player", "company_id": self.company_id}
+                app.session_state["player_navigation"] = "决策"
+                app.run()
+                self.assertFalse(app.exception)
+                key = f"player_decision_draft:{self.company_id}:{round_no}:loan_change"
+                loan = app.number_input(key=key)
+                self.assertEqual(loan.max, 2_300_000)
+                loan.set_value(2_300_000.0).run()
+                self.assertFalse(app.exception)
+                self.assertEqual(app.number_input(key=key).value, 2_300_000)
+                self.assertTrue(any("测试轮和第一轮按主场 武汉" in item.value for item in app.markdown))
+
     def test_unsubmitted_inputs_survive_page_navigation(self) -> None:
         def navigation(app):
             return next(
