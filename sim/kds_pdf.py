@@ -222,5 +222,7 @@ def build_public_kds_pdf(
         )],
         onPage=page_frame,
     ))
+    if settings.get("national_fluctuations_enabled"):
+        story.append(item("National fluctuations: ", "One of cost, average salary, maximum loan, market size or average price changes by +10% or -10%. Defaults: rounds 2, 4, 6...; no test/first-round event. Results carry forward and are disclosed after settlement; loan input shows the final ceiling."))
     doc.build(story)
     return stream.getvalue()

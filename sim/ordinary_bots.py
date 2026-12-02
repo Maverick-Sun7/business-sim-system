@@ -347,7 +347,8 @@ def submit_ordinary_decisions(conn: sqlite3.Connection, round_no: int) -> int:
     settings = {key: (float(configured.get(key, default)) if isinstance(default, (float, int))
                       else configured.get(key, default)) for key, default in DEFAULT_SETTINGS.items()}
     group = _group(settings)
-    markets = {str(row['city']): dict(row) for row in conn.execute('SELECT * FROM market_config ORDER BY city')}
+    from .fluctuations import markets_for_round
+    markets = {str(row['city']): row for row in markets_for_round(conn, round_no)}
     if not markets:
         return 0
     prior = conn.execute('SELECT MAX(round_no) FROM results WHERE round_no>=1 AND round_no<?', (round_no,)).fetchone()[0]

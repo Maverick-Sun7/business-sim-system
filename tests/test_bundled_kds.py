@@ -47,7 +47,7 @@ def test_sheet_can_be_applied_and_survives_upgrade(tmp_path, file, cash, count, 
             assert db.kds_snapshot(conn) == saved
             assert db.get_setting(conn, 'total_rounds') == 9
             assert db.one(conn, "SELECT status FROM rounds")[0] == 'open'
-            assert db.one(conn, "SELECT COUNT(*) FROM kds_presets")[0] == 14
+            assert db.one(conn, "SELECT COUNT(*) FROM kds_presets")[0] == len(list(Path(db.__file__).with_name('kds_presets').glob('*.json'))) + 1
             assert json.loads(db.one(conn, "SELECT payload_json FROM kds_presets WHERE name='自存版本'")[0]) == saved
 
 
@@ -64,7 +64,7 @@ def test_upgrade_adds_missing_sheets_without_replacing_saved_presets(tmp_path):
         db.init_db()
         with db.connect() as conn:
             assert db.kds_snapshot(conn) == original
-            assert db.one(conn, 'SELECT COUNT(*) FROM kds_presets')[0] == 13
+            assert db.one(conn, 'SELECT COUNT(*) FROM kds_presets')[0] == len(list(Path(db.__file__).with_name('kds_presets').glob('*.json')))
             assert json.loads(db.one(conn, "SELECT payload_json FROM kds_presets WHERE name='25人OBOS'")[0]) == payload
 
 
@@ -74,3 +74,26 @@ def test_trial_variants_share_parameters_but_keep_distinct_names():
     sr = json.loads((folder / 'sr_0117_trial.json').read_text())
     assert jrf.pop('name') != sr.pop('name')
     assert jrf == sr
+
+
+def test_allstar_nationals_is_separate_and_applies_original_fees(tmp_path):
+    folder = Path(db.__file__).with_name('kds_presets')
+    original = json.loads((folder / 'allstar_2024.json').read_text())
+    national = json.loads((folder / 'allstar_2024_nationals.json').read_text())
+    fees = dict(transport_cost=4000, worker_training_cost=2500, engineer_training_cost=3000)
+    assert national['name'] != original['name']
+    assert national['fluctuation_plan'] == []
+    assert national['settings']['national_fluctuations_enabled'] == 1
+    assert all(row[k] == v for row in [national['settings'], *national['markets']] for k, v in fees.items())
+    assert all(row[k] == 0 for row in [original['settings'], *original['markets']] for k in fees)
+    with patch.object(db, 'DB_PATH', tmp_path / 'nationals.db'):
+        db.init_db()
+        with db.connect() as conn:
+            db.apply_kds_preset(conn, national['name'])
+            assert db.kds_snapshot(conn) == db._validate_kds_snapshot(national)
+        db.init_db()
+        with db.connect() as conn:
+            assert db.kds_snapshot(conn) == db._validate_kds_snapshot(national)
+            db.apply_kds_preset(conn, original['name'])
+            assert db.get_setting(conn, 'national_fluctuations_enabled') == 0
+            assert all(db.get_setting(conn, k) == 0 for k in fees)

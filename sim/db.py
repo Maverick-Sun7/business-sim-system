@@ -20,7 +20,7 @@ from .defaults import DEFAULT_MARKETS, DEFAULT_SETTINGS, GLOBAL_SETTING_LABELS
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_PATH = Path(os.environ.get("SIM_DB_PATH", BASE_DIR / "data" / "sim.db"))
 LOCAL_BOT_ONLY = os.environ.get("SIM_LOCAL_BOT_ONLY") == "1"
-DB_API_VERSION = 15
+DB_API_VERSION = 16
 OBOS_PRESET_NAME = "25人OBOS"
 SMALL_FIELD_PRESET_NAME = "3人2000场"
 KDS_SETTING_FIELDS = {key: label for key, label in GLOBAL_SETTING_LABELS.items()
@@ -113,8 +113,10 @@ def settings_dict(conn: sqlite3.Connection) -> dict[str, float | int | str]:
 
 
 def kds_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    from .fluctuations import plans
     return {
         "version": 1,
+        "fluctuation_plan": plans(conn),
         "settings": {key: get_setting(conn, key, DEFAULT_SETTINGS[key], type(DEFAULT_SETTINGS[key]))
                      for key in KDS_SETTING_FIELDS},
         "markets": [dict(row) for row in all_rows(
@@ -138,10 +140,14 @@ def _validate_kds_snapshot(payload: Any) -> dict[str, Any]:
     # Existing exported presets predate the optional salary trial setting.
     if isinstance(settings, dict) and "cpi_ma_salary_exponent" not in settings:
         settings = {**settings, "cpi_ma_salary_exponent": DEFAULT_SETTINGS["cpi_ma_salary_exponent"]}
+    if isinstance(settings, dict) and "national_fluctuations_enabled" not in settings:
+        settings = {**settings, "national_fluctuations_enabled": 0}
     if not isinstance(settings, dict) or set(settings) != set(KDS_SETTING_FIELDS):
         raise ValueError("KDS 全局参数不完整或包含未知字段，请使用本系统导出的预设 JSON。")
     settings = {key: _kds_number(settings[key], label, integer=type(DEFAULT_SETTINGS[key]) is int)
                 for key, label in KDS_SETTING_FIELDS.items()}
+    if settings["national_fluctuations_enabled"] not in (0, 1):
+        raise ValueError("国赛波动开关只能为 0 或 1。")
     if settings["cpi_ma_salary_exponent"] > 4.0:
         raise ValueError("MA 工资修正强度必须在 0 到 4 之间。")
     positive = ("component_workers", "component_hours", "product_engineers", "product_hours",
@@ -167,7 +173,9 @@ def _validate_kds_snapshot(payload: Any) -> dict[str, Any]:
             raise ValueError(f"{city} 的主场开关或贷款区间无效。")
         cities.add(city)
         validated.append(record)
-    return {"version": 1, "settings": settings, "markets": sorted(validated, key=lambda r: r["city"])}
+    from .fluctuations import validate_plan
+    return {"version": 1, "settings": settings, "markets": sorted(validated, key=lambda r: r["city"]),
+            "fluctuation_plan": validate_plan(payload.get("fluctuation_plan", []))}
 
 
 def save_kds_preset(conn: sqlite3.Connection, name: str, payload: Any = None) -> None:
@@ -242,6 +250,8 @@ def apply_kds_preset(conn: sqlite3.Connection, name: str, *, rebuild_bot_roster:
     for key, value in payload["settings"].items():
         set_setting(conn, key, value)
     assignments = ",".join(f"{field}=excluded.{field}" for field in KDS_MARKET_FIELDS[1:])
+    from .fluctuations import save_plans
+    save_plans(conn, payload.get("fluctuation_plan", []))
     placeholders = ",".join("?" for _ in KDS_MARKET_FIELDS)
     conn.executemany(
         f"INSERT INTO market_config({','.join(KDS_MARKET_FIELDS)}) VALUES({placeholders}) "
@@ -264,6 +274,8 @@ def apply_kds_preset(conn: sqlite3.Connection, name: str, *, rebuild_bot_roster:
 
 def init_db() -> None:
     with connect() as conn:
+        from .fluctuations import create_tables
+        create_tables(conn)
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings(
@@ -856,6 +868,8 @@ def open_next_round(
         "VALUES(?,'open',?,?,NULL)",
         (next_round, start.isoformat(), end.isoformat()),
     )
+    from .fluctuations import prepare_round
+    prepare_round(conn, next_round)
     for company_id, amount in clean_bonuses.items():
         conn.execute("UPDATE companies SET cash=cash+? WHERE id=?", (amount, company_id))
         conn.execute(
@@ -886,6 +900,8 @@ def rollback_latest_settled_round(conn: sqlite3.Connection, duration_minutes: in
 
     _restore_snapshot_state(conn, snapshot)
 
+    conn.execute("DELETE FROM round_fluctuations WHERE round_no>?", (target_round,))
+    conn.execute("UPDATE round_fluctuations SET revealed=0 WHERE round_no=?", (target_round,))
     conn.execute("DELETE FROM market_round_stats WHERE round_no>=?", (target_round,))
     conn.execute("DELETE FROM city_results WHERE round_no>=?", (target_round,))
     conn.execute("DELETE FROM results WHERE round_no>=?", (target_round,))
@@ -927,7 +943,7 @@ def reset_competition(conn: sqlite3.Connection) -> None:
         "last_error=NULL,retry_not_before=NULL,last_action='reset_competition',updated_at=? WHERE id=1",
         (now_iso(),),
     )
-    for table in ("round_bonuses", "round_snapshots", "market_round_stats", "city_results", "results", "city_decisions", "decisions", "agents", "employee_cohorts", "rounds"):
+    for table in ("round_fluctuations", "round_bonuses", "round_snapshots", "market_round_stats", "city_results", "results", "city_decisions", "decisions", "agents", "employee_cohorts", "rounds"):
         conn.execute(f"DELETE FROM {table}")
     initial_cash = get_setting(conn, "initial_cash", 15_000_000)
     conn.execute(

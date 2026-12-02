@@ -8,6 +8,7 @@ from typing import Any
 
 from .cpi import allocate_city_cpi, investment_average_prices, salary_ma_multiplier
 from .finance import build_finance_ledger
+from .fluctuations import factor, markets_for_round, prepare_round, event_report
 from .db import (
     all_rows,
     capture_round_snapshot,
@@ -20,7 +21,7 @@ from .db import (
 )
 
 
-ENGINE_API_VERSION = 16
+ENGINE_API_VERSION = 17
 
 
 def market_size(market: sqlite3.Row | dict[str, Any], round_no: int, growth: float) -> float:
@@ -102,11 +103,11 @@ def available_loan_limit(net_assets: float, threshold: float, minimum: float, ma
     return min(ceiling, max(floor, calculated))
 
 
-def loan_ceiling_for_round(round_no: int, home_market: dict[str, Any] | sqlite3.Row, global_maximum: float) -> float:
+def loan_ceiling_for_round(round_no: int, home_market: dict[str, Any] | sqlite3.Row, global_maximum: float, *, conn=None) -> float:
     """The city ceiling applies to round one/test; later rounds use one global ceiling."""
     if int(round_no) <= 1:
         return max(0.0, float(home_market["max_loan"]))
-    return max(0.0, float(global_maximum))
+    return max(0.0, float(global_maximum)) * (factor(conn, "loan", round_no) if conn is not None else 1.0)
 
 
 def current_company_net_assets(conn: sqlite3.Connection, company: sqlite3.Row | dict[str, Any]) -> float:
@@ -288,7 +289,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         raise ValueError("本轮已经结算。")
 
     companies = all_rows(conn, "SELECT * FROM companies ORDER BY id")
-    markets = all_rows(conn, "SELECT * FROM market_config ORDER BY city")
+    markets = markets_for_round(conn, round_no, actual=not _operations_only)
     if not companies or not markets:
         raise ValueError("缺少队伍或市场配置。")
     missing = [
@@ -304,6 +305,12 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
     # settlement itself fails.
     if not _operations_only:
         capture_round_snapshot(conn, round_no)
+
+    if not _operations_only:
+        prepare_round(conn, round_no)
+        markets = markets_for_round(conn, round_no, actual=True)
+    market_by_city = {row["city"]: row for row in markets}
+    salary_wave = factor(conn, "salary", round_no, actual=not _operations_only)
 
     a = get_setting(conn, "component_workers", 3.0)
     b = get_setting(conn, "component_hours", 7.0)
@@ -343,7 +350,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         home_row = one(conn, "SELECT * FROM market_config WHERE city=?", (company["home_city"],))
         if home_row is None:
             raise ValueError(f"{company['code']} 尚未设置有效主场。")
-        home = dict(home_row)
+        home = market_by_city[str(company["home_city"])]
         previous_workers = employee_count(conn, company_id, "worker")
         previous_engineers = employee_count(conn, company_id, "engineer")
         worker_delta = max(int(decision["worker_delta"]), -previous_workers)
@@ -376,11 +383,11 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         )
 
     average_worker_wages = {
-        city: weighted_salary_average(rows, worker_salary_fallbacks[city])
+        city: weighted_salary_average(rows, worker_salary_fallbacks[city]) * salary_wave
         for city, rows in worker_average_rows.items()
     }
     average_engineer_wages = {
-        city: weighted_salary_average(rows, engineer_salary_fallbacks[city])
+        city: weighted_salary_average(rows, engineer_salary_fallbacks[city]) * salary_wave
         for city, rows in engineer_average_rows.items()
     }
     market_base_averages = {
@@ -485,7 +492,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         debt = float(company["debt"])
         cash = max(0.0, float(company["cash"]))
         loan_base_net_assets = current_company_net_assets(conn, company)
-        loan_ceiling = loan_ceiling_for_round(round_no, home, global_max_loan)
+        loan_ceiling = loan_ceiling_for_round(round_no, home, global_max_loan, conn=conn)
         loan_limit = available_loan_limit(
             loan_base_net_assets, loan_threshold, float(home.get("min_loan", 0.0)), loan_ceiling,
             round_no=round_no,
@@ -543,7 +550,10 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         worker_training_cost = get_setting(conn, "worker_training_cost", 0.0)
         engineer_training_cost = get_setting(conn, "engineer_training_cost", 0.0)
         requested_training = max(actual_worker_delta, 0) * worker_training_cost + max(actual_engineer_delta, 0) * engineer_training_cost
-        cash, training_cost = spend(cash, requested_training)
+        cash, training_cash = spend(cash, requested_training)
+        training_debt = max(0.0, requested_training - training_cash)
+        debt += training_debt
+        training_cost = requested_training
 
         active_patents = int(company["patents"])
         material_multiplier = patent_factor ** active_patents
@@ -697,7 +707,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             "worker_wage_cost": worker_wage_cost, "engineer_wage_cost": engineer_wage_cost, "wage_cost": worker_wage_cost + engineer_wage_cost,
             "layoff_cost": layoff_cost, "layoff_cash": layoff_cash, "layoff_debt": layoff_debt,
             "quit_penalty": quit_penalty, "quit_penalty_cash": quit_penalty_cash, "quit_penalty_debt": quit_penalty_debt,
-            "training_cost": training_cost,
+            "training_cost": training_cost, "training_cash": training_cash, "training_debt": training_debt,
             "component_material_cost": component_material_cost, "product_material_cost": product_material_cost,
             "component_storage_cost": component_storage_cost, "product_storage_cost": product_storage_cost, "storage_cost": storage_cost,
             "component_storage_before": component_storage_before, "product_storage_before": product_storage_before,
@@ -883,7 +893,9 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         pairs = [(float(state["city_decisions"][city]["price"]), float(state["city_sales_units"][city])) for state in states.values()]
         total_volume = sum(quantity for _, quantity in pairs)
         base_average = market_base_averages[city]
-        average_price = weighted_market_average(base_average, size, pairs)
+        average_before_wave = weighted_market_average(base_average, size, pairs)
+        event = event_report(conn, round_no)
+        average_price = average_before_wave * (event["multiplier"] if event and event["kind"] == "average_price" else 1.0)
         market_round_stats[city] = {"base_average_price": base_average, "average_price": average_price, "market_size": size, "player_total_volume": total_volume}
         conn.execute(
             "INSERT INTO market_round_stats(city,round_no,base_average_price,average_price,market_size,player_total_volume) VALUES(?,?,?,?,?,?) "
@@ -953,8 +965,11 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
 
         inventory = max(0, int(state["available"] - sold))
         cash = state["cash_pre_sales"] + revenue
+        # Freight is mandatory per unit actually sold away from home, after revenue.
+        cash, transport_cash = spend(cash, requested_transport_total)
+        transport_debt = max(0.0, requested_transport_total - transport_cash)
+        transport_cost = requested_transport_total
         cash, research = spend(cash, state["research_requested"])
-        cash, transport_cost = spend(cash, requested_transport_total)
         total_report_cost = 0.0
         for item in city_report_rows:
             if not item["report_requested"] or cash + 1e-9 < report_cost_each:
@@ -964,7 +979,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             item["report_purchased"] = True
 
         interest = max(0.0, float(state["debt_before_interest"])) * float(home["interest_rate"])
-        debt = float(state["debt_before_interest"]) + interest
+        debt = float(state["debt_before_interest"]) + interest + transport_debt
         pre_sales_cost = state["wage_cost"] + state["layoff_cost"] + state["quit_penalty"] + state["training_cost"] + state["component_material_cost"] + state["product_material_cost"] + state["storage_cost"] + state["agent_cost"] + state["marketing_total"] + state["quality"] + state["management"]
         operating_cost = pre_sales_cost + research + total_report_cost + transport_cost + interest
         pre_tax_profit = revenue - operating_cost
@@ -1000,7 +1015,8 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
                 "worker_wages": state["worker_wage_cost"], "engineer_wages": state["engineer_wage_cost"], "wages": state["wage_cost"],
                 "layoff": state["layoff_cost"], "layoff_cash": state["layoff_cash"], "layoff_debt": state["layoff_debt"],
                 "quit_penalty": state["quit_penalty"], "quit_penalty_cash": state["quit_penalty_cash"], "quit_penalty_debt": state["quit_penalty_debt"],
-                "training": state["training_cost"],
+                "training": state["training_cost"], "training_cash": state["training_cash"], "training_debt": state["training_debt"],
+                "transport_cash": transport_cash, "transport_debt": transport_debt,
                 "component_material": state["component_material_cost"], "product_material": state["product_material_cost"],
                 "component_storage": state["component_storage_cost"], "product_storage": state["product_storage_cost"],
                 "materials": state["component_material_cost"] + state["product_material_cost"], "storage": state["storage_cost"],
@@ -1012,6 +1028,8 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
                 "sales_revenue": revenue, "research": research, "market_reports": total_report_cost, "transport": transport_cost, "interest": interest, "tax": tax,
                 "project_bonus": project_bonus, "bonus_in_round_begins": True, "round_ends": cash,
             },
+            "fluctuation": event_report(conn, round_no),
+            "market_observations": [{"city": city, **values} for city, values in market_round_stats.items()],
             "human_resources": {
                 "workers": state["workers"], "engineers": state["engineers"], "previous_workers": state["previous_workers"], "previous_engineers": state["previous_engineers"],
                 "worker_delta": state["worker_delta"], "engineer_delta": state["engineer_delta"], "effective_workers": state["effective_workers"], "effective_engineers": state["effective_engineers"],
@@ -1073,4 +1091,5 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             "UPDATE companies SET cash=?,debt=?,patents=?,research_balance=?,component_inventory=?,product_inventory=? WHERE id=?",
             (cash, debt, patents_after, research_balance_after, state["component_surplus"], inventory, company_id),
         )
+    conn.execute("UPDATE round_fluctuations SET revealed=1 WHERE round_no=?", (round_no,))
     conn.execute("UPDATE rounds SET status='settled',settled_at=? WHERE round_no=?", (now_iso(), round_no))

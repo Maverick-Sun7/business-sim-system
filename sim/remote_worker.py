@@ -22,9 +22,9 @@ from concurrent.futures import ThreadPoolExecutor
 from .defaults import DEFAULT_SETTINGS
 
 PROTOCOL = 2
-REMOTE_API_VERSION = 7
+REMOTE_API_VERSION = 8
 TABLES = ("settings", "companies", "employee_cohorts", "market_config", "rounds",
-          "decisions", "city_decisions", "agents", "results", "city_results", "market_round_stats")
+          "decisions", "city_decisions", "agents", "results", "city_results", "market_round_stats", "round_fluctuations")
 _LOCK = threading.Lock()
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _RETRYABLE_HTTP_STATUSES = {408, 429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
@@ -171,6 +171,12 @@ def _state(conn: sqlite3.Connection) -> dict:
         records = [list(row) for row in conn.execute(f'SELECT {quoted} FROM "{table}" ORDER BY rowid')]
         if table == "settings":
             records = [r for r in records if r[columns.index("key")] in DEFAULT_SETTINGS]
+        if table == "round_fluctuations":
+            # A remote Bot receives only observed history and the visible loan cap.
+            for record in records:
+                if not record[columns.index("revealed")] and record[columns.index("kind")] != "loan":
+                    record[columns.index("kind")] = "none"
+                    record[columns.index("direction")] = 0
         # Build a fresh DB on the worker; removed secrets cannot survive in
         # SQLite free pages as they could in an edited database backup.
         state[table] = {"schema": schema[0], "columns": columns, "rows": records}
@@ -299,6 +305,8 @@ def load_snapshot(conn: sqlite3.Connection, state: dict) -> None:
             rows = [list(row) + [""] for row in rows]
         quoted = ",".join('"' + c.replace('"', '""') + '"' for c in columns)
         conn.executemany(f'INSERT INTO "{table}" ({quoted}) VALUES ({",".join("?" for _ in columns)})', rows)
+    from .fluctuations import create_tables
+    create_tables(conn)
     conn.commit()
 
 

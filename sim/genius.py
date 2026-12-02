@@ -6,13 +6,14 @@ from contextlib import closing
 from fractions import Fraction
 from math import lcm
 
+from .fluctuations import markets_for_round, factor
 from .db import all_rows, one, settings_dict, now_iso
 from .engine import (
     available_loan_limit, current_company_net_assets, loan_ceiling_for_round,
     market_size, proportional_quits, settle_round, spend, weighted_salary_average,
 )
 
-GENIUS_API_VERSION = 4
+GENIUS_API_VERSION = 5
 
 DECISION_FIELDS = (
     "loan_change", "worker_delta", "worker_salary", "engineer_delta", "engineer_salary",
@@ -58,7 +59,7 @@ def _staff_planner(conn, company_id, round_no, role, wage, initial_wage, people_
     cohorts = all_rows(conn, "SELECT count, hire_round FROM employee_cohorts WHERE company_id=? AND role=? "
                        "ORDER BY hire_round, id", (company_id, role))
     current = sum(row["count"] for row in cohorts)
-    average = weighted_salary_average([(1, wage, initial_wage)], initial_wage)
+    average = weighted_salary_average([(1, wage, initial_wage)], initial_wage) * factor(conn, "salary", round_no)
     multiplier = min(wage / max(average, 1.), 1.10)
 
     def staff_delta(units_required):
@@ -100,10 +101,10 @@ def plan_genius_decision(conn, company_id, round_no, parameters, cities):
     if not has_genius_access(conn, company_id):
         raise ValueError("此队伍当前未获授天才模式。")
     company = one(conn, "SELECT * FROM companies WHERE id=?", (company_id,))
-    home = one(conn, "SELECT * FROM market_config WHERE city=?", (company["home_city"],))
+    markets = {row["city"]: row for row in markets_for_round(conn, round_no)}
+    home = markets.get(company["home_city"])
     if home is None:
         raise ValueError("请先选择主场。")
-    markets = {row["city"]: row for row in all_rows(conn, "SELECT * FROM market_config ORDER BY city")}
     if markets.keys() != cities.keys():
         raise ValueError("市场配置已变化，请刷新后重新计算。")
     for city, route in cities.items():
@@ -122,7 +123,7 @@ def plan_genius_decision(conn, company_id, round_no, parameters, cities):
         raise ValueError("指数和预留现金请输入有效的非负数。")
     settings = settings_dict(conn)
     cash, reserve, loan = float(company["cash"]), parameters["reserve"], parameters["loan_change"]
-    ceiling = loan_ceiling_for_round(round_no, home, settings["global_max_loan"])
+    ceiling = loan_ceiling_for_round(round_no, home, settings["global_max_loan"], conn=conn)
     loan_limit = available_loan_limit(current_company_net_assets(conn, company),
                                      settings["loan_asset_threshold"], home["min_loan"], ceiling,
                                      round_no=round_no)
@@ -245,7 +246,7 @@ def _estimate_cashflow(company, state, markets, settings, round_no, sell_through
     for label, amount in (
         ("贷款变化", state["loan_change"]), ("工人工资", -state["worker_wage_cost"]),
         ("工程师工资", -state["engineer_wage_cost"]), ("裁员补偿", -state["layoff_cash"]),
-        ("离职补偿", -state["quit_penalty_cash"]), ("培训费", -state["training_cost"]),
+        ("离职补偿", -state["quit_penalty_cash"]), ("培训费", -state.get("training_cash", state["training_cost"])),
         ("零件材料", -state["component_material_cost"]), ("零件仓储", -state["component_storage_cost"]),
         ("产品材料", -state["product_material_cost"]), ("产品仓储", -state["product_storage_cost"]),
         ("Agent 变更", -state["agent_cost"]), ("城市营销 MI", -state["marketing_total"]),
@@ -273,10 +274,12 @@ def _estimate_cashflow(company, state, markets, settings, round_no, sell_through
     transport_request = sum(units for city, units in shipments.items() if city != company["home_city"])
     transport_request *= settings["transport_cost"]
     rows.append(("假设销售收入", revenue, balance + revenue))
-    balance, research = spend(balance + revenue, state["research_requested"])
+    balance, transport_cash = spend(balance + revenue, transport_request)
+    transport = transport_request
+    transport_debt = transport_request - transport_cash
+    rows.append(("运输费", -transport_cash, balance))
+    balance, research = spend(balance, state["research_requested"])
     rows.append(("研发 / 专利投入", -research, balance))
-    balance, transport = spend(balance, transport_request)
-    rows.append(("运输费", -transport, balance))
     report_cost = settings["report_cost"]
     reports = 0.
     for route in state["city_decisions"].values():
@@ -285,9 +288,9 @@ def _estimate_cashflow(company, state, markets, settings, round_no, sell_through
             reports += paid
     rows.append(("市场报告", -reports, balance))
     interest = max(0., state["debt_before_interest"]) * state["home"]["interest_rate"]
-    operating_cost = company["cash"] + state["loan_change"] - state["cash_pre_sales"] + research + transport + reports
+    operating_cost = company["cash"] + state["loan_change"] - state["cash_pre_sales"] + state.get("training_debt", 0.) + state.get("layoff_debt", 0.) + state.get("quit_penalty_debt", 0.) + research + transport + reports
     balance, tax = spend(balance, max(0., (revenue - operating_cost - interest) * settings["tax_rate"]))
     rows.append(("所得税", -tax, balance))
     rows.append(("预计期末现金", None, balance))
-    return {"rows": rows, "sold": sold, "debt": state["debt_before_interest"] + interest,
+    return {"rows": rows, "sold": sold, "debt": state["debt_before_interest"] + interest + transport_debt,
             "cash_after_sales": balance}

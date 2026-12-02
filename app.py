@@ -40,17 +40,18 @@ from sim import genius as _genius_module
 # import one consistent version of the application.
 if (
     not hasattr(_db_module, "delete_city")
-    or getattr(_db_module, "DB_API_VERSION", 0) < 15
+    or getattr(_db_module, "DB_API_VERSION", 0) < 16
     or not hasattr(_engine_module, "current_company_net_assets")
     or not hasattr(_db_module, "rollback_latest_settled_round")
     or not hasattr(_db_module, "prepare_first_round_after_test")
     or getattr(_cpi_module, "CPI_API_VERSION", 0) < 7
-    or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 16
-    or getattr(_bots_module, "BOT_API_VERSION", 0) < 57
+    or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 17
+    or getattr(_bots_module, "BOT_API_VERSION", 0) < 58
     or getattr(_ai_training_module, "AI_TRAINING_API_VERSION", 0) < 2
 ):
     importlib.invalidate_caches()
     importlib.reload(importlib.import_module("sim.defaults"))
+    importlib.reload(importlib.import_module("sim.fluctuations"))
     importlib.reload(_db_module)
     importlib.reload(_ai_training_module)
     importlib.reload(_cpi_module)
@@ -63,13 +64,13 @@ if (
     importlib.reload(importlib.import_module("sim.report_pdf"))
     importlib.reload(importlib.import_module("sim.local_launcher"))
 
-if getattr(_genius_module, "GENIUS_API_VERSION", 0) < 4:
+if getattr(_genius_module, "GENIUS_API_VERSION", 0) < 5:
     importlib.invalidate_caches()
     importlib.reload(_genius_module)
 
 from sim.bots import finalize_super_bot_decisions, submit_bot_decisions
 from sim import remote_worker as _remote_worker_module
-if getattr(_remote_worker_module, "REMOTE_API_VERSION", 0) < 7:
+if getattr(_remote_worker_module, "REMOTE_API_VERSION", 0) < 8:
     importlib.invalidate_caches()
     importlib.reload(_remote_worker_module)
 from sim.remote_worker import (
@@ -136,13 +137,14 @@ from sim.ai_training import (
 )
 from sim.defaults import GLOBAL_SETTING_LABELS, MARKET_COLUMNS
 from sim.chart_palette import wealth_color_range
+from sim.fluctuations import KINDS as FLUCTUATION_KINDS, markets_for_round, plans as fluctuation_plans, save_plans as save_fluctuation_plans
 from sim.engine import available_loan_limit, current_company_net_assets, loan_ceiling_for_round, market_size, settle_round, weighted_market_average
 from sim.report_pdf import build_round_report_pdf
 from sim.finance import asset_reconciliation, build_finance_ledger
 from sim.genius import has_genius_access, plan_genius_decision, set_genius_access, write_decision
 from sim.kds_pdf import build_public_kds_pdf
 from sim import local_launcher as _local_launcher_module
-if getattr(_local_launcher_module, "LAUNCHER_API_VERSION", 0) < 4:
+if getattr(_local_launcher_module, "LAUNCHER_API_VERSION", 0) < 5:
     importlib.invalidate_caches()
     importlib.reload(_local_launcher_module)
 from sim.local_launcher import build_local_worker_launcher_zip
@@ -922,7 +924,7 @@ def render_login() -> None:
               <div class="login-brand"><span>ASIA</span> BUSINESS SIMULATION</div>
               <div class="login-welcome">WELCOME</div>
               <div class="login-subtitle">全新商业挑战 · 多城市经营决策系统</div>
-              <div class="login-subtitle">2026.12.02 · 盈利优先与动态竞价版</div>
+              <div class="login-subtitle">2026.12.03 · 国赛正式版 N1</div>
               <div class="sim-visual" aria-hidden="true">
                 <div class="sim-board"></div>
                 <div class="sim-token one">¥</div>
@@ -1483,8 +1485,8 @@ def render_player_decision(company: sqlite3.Row) -> None:
             return
         end = parse_time(round_row["ends_at"])
         round_no = int(round_row["round_no"])
-        markets = all_rows(conn, "SELECT * FROM market_config ORDER BY city")
-        home = one(conn, "SELECT * FROM market_config WHERE city=?", (company["home_city"],))
+        markets = markets_for_round(conn, round_no)
+        home = next(row for row in markets if row["city"] == company["home_city"])
         current_workers = employee_count(conn, company["id"], "worker")
         current_engineers = employee_count(conn, company["id"], "engineer")
         previous_worker_salary = previous_salary(conn, company, round_no, "worker_salary", float(home["worker_initial_salary"]))
@@ -1519,7 +1521,7 @@ def render_player_decision(company: sqlite3.Row) -> None:
         worker_salary_low, worker_salary_high = salary_bounds(settings, previous_worker_salary)
         engineer_salary_low, engineer_salary_high = salary_bounds(settings, previous_engineer_salary)
         loan_base_net_assets = current_company_net_assets(conn, company)
-        loan_ceiling = loan_ceiling_for_round(round_no, home, float(settings["global_max_loan"]))
+        loan_ceiling = loan_ceiling_for_round(round_no, home, float(settings["global_max_loan"]), conn=conn)
         loan_limit = available_loan_limit(
             loan_base_net_assets,
             float(settings["loan_asset_threshold"]),
@@ -1620,7 +1622,7 @@ def render_player_decision(company: sqlite3.Row) -> None:
                 key=f"{widget_prefix}engineer_salary",
             )
             st.caption(
-                f"当前：工人 {current_workers:,}、工程师 {current_engineers:,}。新员工按全局 KDS 收取培训费；第三轮起老员工享受经验倍率。"
+                f"当前：工人 {current_workers:,}、工程师 {current_engineers:,}。每次招聘新人按 KDS 收一次培训费，裁掉后再招仍收费；第三轮起老员工享受经验倍率。"
             )
 
         with st.expander("🏭 生产与研发", expanded=True):
@@ -1862,6 +1864,12 @@ def render_report_detail(conn: sqlite3.Connection, company_id: int, round_no: in
         st.warning("本轮销售前现金不足，以下投入未足额执行；指数按实际支付金额计算。")
         st.dataframe(pd.DataFrame(investment_shortfalls), hide_index=True, use_container_width=True)
 
+    wave = report.get("fluctuation")
+    if wave:
+        st.info(f"本轮国赛波动：{wave['label']} {wave['direction'] * 10:+d}%；结果已计入本轮报表，并沿用至后续回合。")
+    if report.get("market_observations"):
+        st.markdown("#### 本轮市场结果")
+        st.dataframe(pd.DataFrame(report["market_observations"]).rename(columns={"city": "城市", "market_size": "市场大小", "base_average_price": "期初参考均价", "average_price": "最终均价", "player_total_volume": "总销量"}), hide_index=True, use_container_width=True)
     hr = report["human_resources"]
     st.markdown('<div class="report-title">人力资源 Human Resources</div>', unsafe_allow_html=True)
     hr_frame = pd.DataFrame([
@@ -2109,6 +2117,8 @@ def render_player_kds(company: sqlite3.Row) -> None:
         file_name="Public_KDS.pdf", mime="application/pdf", use_container_width=True,
         key="player_public_kds_pdf",
     )
+    if settings.get("national_fluctuations_enabled"):
+        st.info("本场启用国赛 ±10% 波动：默认第 2、4、6…轮可能变化，每轮一种，方向及类型不提前公开；结果以结算报表为准。测试轮和第一轮不波动。")
     st.markdown(f'<div class="report-note" style="text-align:right">Initial Cash · 初始现金：<b>{money(settings["initial_cash"])}</b></div>', unsafe_allow_html=True)
     st.markdown('<div class="report-title">Markets Details · 城市参数</div>', unsafe_allow_html=True)
     market_frame = pd.DataFrame(
@@ -2733,11 +2743,11 @@ def render_admin_decisions() -> None:
     engineer_low, engineer_high = salary_bounds(settings, previous_engineer_salary)
     with connect() as conn:
         loan_base_net_assets = current_company_net_assets(conn, company)
-    loan_ceiling = loan_ceiling_for_round(round_no, home, float(settings["global_max_loan"]))
-    loan_limit = available_loan_limit(
-        loan_base_net_assets, float(settings["loan_asset_threshold"]), float(home["min_loan"]), loan_ceiling,
-        round_no=round_no,
-    )
+        loan_ceiling = loan_ceiling_for_round(round_no, home, float(settings["global_max_loan"]), conn=conn)
+        loan_limit = available_loan_limit(
+            loan_base_net_assets, float(settings["loan_asset_threshold"]), float(home["min_loan"]), loan_ceiling,
+            round_no=round_no,
+        )
     with st.form(f"admin_decision_{round_no}_{company['id']}"):
         with st.expander("💰 银行贷款", expanded=True):
             st.caption(
@@ -2867,6 +2877,51 @@ def render_kds_library(presets: list[sqlite3.Row], competition_started: bool) ->
                 st.rerun()
 
 
+def render_fluctuation_controls() -> None:
+    # Called only by administrator pages. Player KDS/PDF never receives this plan.
+    with connect() as conn:
+        enabled = bool(get_setting(conn, "national_fluctuations_enabled", 0, int))
+        total = max(1, get_setting(conn, "total_rounds", 5, int))
+        saved = {row["round_no"]: row for row in fluctuation_plans(conn)}
+        draws = all_rows(conn, "SELECT * FROM round_fluctuations ORDER BY round_no")
+        locked = {int(row["round_no"]) for row in all_rows(conn, "SELECT round_no FROM rounds WHERE status<>'waiting' OR starts_at IS NOT NULL")}
+    with st.expander("国赛波动计划（仅管理员可见）", expanded=enabled):
+        st.caption("每轮最多一种，固定涨或跌 10%，结果持续沿用。默认第 2、4、6…轮随机，其他轮不波动。可提前给第 3、5…轮另作安排；回合开始后锁定，刷新不会重抽。工资只波动 avg，不改变玩家填写的月薪。")
+        if not enabled:
+            st.info("当前 KDS 未启用国赛波动；可先保存计划，再到 KDS 打开开关。")
+        if draws:
+            st.dataframe(pd.DataFrame([{"回合": row["round_no"], "实际波动": FLUCTUATION_KINDS.get(row["kind"], "不波动"), "涨跌": f"{row['direction'] * 10:+d}%" if row["kind"] != "none" else "—", "状态": "已公布" if row["revealed"] else "已锁定，玩家不可见"} for row in draws]), hide_index=True, use_container_width=True)
+        if total < 2:
+            st.caption("测试轮和第一轮固定不波动。")
+            return
+        labels = {"default": "默认安排", "none": "不波动", "random": "随机五选一", **FLUCTUATION_KINDS}
+        inverse = {label: key for key, label in labels.items()}
+        directions = {0: "随机涨跌", 1: "增加 10%", -1: "减少 10%"}
+        inverse_direction = {label: key for key, label in directions.items()}
+        rows = [{"回合": r, "波动类型": labels[saved.get(r, {}).get("kind", "default")], "方向": directions[saved.get(r, {}).get("direction", 0)], "已开始": r in locked} for r in range(2, total + 1)]
+        revision = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:16]
+        with st.form("national_fluctuation_plan"):
+            edited = st.data_editor(pd.DataFrame(rows), hide_index=True, use_container_width=True,
+                disabled=["回合", "已开始"], column_config={
+                    "波动类型": st.column_config.SelectboxColumn(options=list(labels.values()), required=True),
+                    "方向": st.column_config.SelectboxColumn(options=list(directions.values()), required=True),
+                }, key=f"national_fluctuation_plan_editor_{revision}")
+            save = st.form_submit_button("保存未来回合波动计划")
+        if save:
+            try:
+                proposals = [saved[r] for r in saved if r > total]
+                for row in edited.to_dict("records"):
+                    kind = inverse[row["波动类型"]]
+                    if kind != "default":
+                        proposals.append({"round_no": int(row["回合"]), "kind": kind, "direction": inverse_direction[row["方向"]]})
+                with connect() as conn:
+                    save_fluctuation_plans(conn, proposals)
+                flash("success", "未来回合波动计划已保存；测试轮和第一轮不波动。")
+                st.rerun()
+            except (ValueError, KeyError) as exc:
+                st.error(str(exc))
+
+
 def render_admin_kds() -> None:
     hero("KDS 设置", "修改将影响后续结算；已结算结果不会追溯变化。")
     with connect() as conn:
@@ -2908,7 +2963,9 @@ def render_admin_kds() -> None:
             cols = st.columns(3)
             for offset, key in enumerate(items[start:start + 3]):
                 default = settings[key]
-                if key == "cpi_ma_salary_exponent":
+                if key == "national_fluctuations_enabled":
+                    values[key] = int(cols[offset].toggle(GLOBAL_SETTING_LABELS[key], value=bool(default), key=f"setting_{revision}_{key}", disabled=not unlocked))
+                elif key == "cpi_ma_salary_exponent":
                     values[key] = cols[offset].number_input(GLOBAL_SETTING_LABELS[key], min_value=0.0, max_value=4.0,
                         value=min(4.0, max(0.0, float(default))), step=0.1, key=f"setting_{revision}_{key}", disabled=not unlocked)
                 elif isinstance(default, int):
@@ -2934,6 +2991,7 @@ def render_admin_kds() -> None:
             flash("success", "全局 KDS 已保存。")
             st.rerun()
 
+    render_fluctuation_controls()
     st.subheader("城市参数")
     frame = pd.DataFrame([dict(row) for row in markets])
     ordered_columns = [column for column in MARKET_COLUMNS if column in frame.columns]
@@ -3090,6 +3148,7 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
             round_row and remote_pending(conn, int(round_row["round_no"]))
         )
     round_banner(round_row)
+    render_fluctuation_controls()
     if LOCAL_BOT_ONLY:
         st.info("计算方式：本机 CPU 直算，无需联网或连接计算线路。")
     else:
@@ -3576,7 +3635,7 @@ def main() -> None:
         }
         with st.sidebar:
             st.markdown("## ABS · Bot 本地版")
-            st.caption("2026.12.02 盈利优先与动态竞价版 · 首轮贷款修正版 · 本机多核运算")
+            st.caption("2026.12.03 国赛正式版 N1 · 本机多核运算")
             page = st.radio("导航", list(pages), label_visibility="collapsed", key="local_navigation")
         pages[page]()
         if not _running_under_app_test():

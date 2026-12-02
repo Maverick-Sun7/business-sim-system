@@ -35,6 +35,7 @@ from .cpi import (
     prepare_city_cpi_for_company,
     prepare_investment_average_prices,
 )
+from .fluctuations import markets_for_round, factor as fluctuation_factor
 from .db import all_rows, effective_employee_count, employee_count, get_setting, now_iso, one
 from .engine import (
     available_loan_limit, current_company_net_assets, effective_research_probability,
@@ -42,7 +43,7 @@ from .engine import (
 )
 
 
-BOT_API_VERSION = 57
+BOT_API_VERSION = 58
 _SUPER_BOT_SUBMISSION_LOCK = threading.Lock()
 _FORECAST_POOL_LOCK = threading.Lock()
 _FORECAST_POOL: ProcessPoolExecutor | None = None
@@ -1571,7 +1572,7 @@ def _recheck_super_relative_competition(conn, round_no):
             'WHERE round_no>=1 AND round_no<?) AND market_size>0 AND player_total_volume>=CAST(market_size AS INTEGER)',
             (round_no,)))
         if not competition:
-            market_rows=[dict(row) for row in all_rows(conn,'SELECT * FROM market_config ORDER BY city')]
+            market_rows=markets_for_round(conn, round_no)
             forecast=_forecast_submitted_market(conn,round_no,market_rows,include_inputs=True)
             competition=any(m['market_size']>0 and sum(p['sold_units'].get(m['city'],0.)
                 for p in forecast['companies'].values())>=max(1,math.floor(m['market_size']))
@@ -1618,6 +1619,11 @@ def _bot_trial_database(conn: sqlite3.Connection):
     with closing(sqlite3.connect(":memory:")) as trial:
         trial.row_factory = sqlite3.Row
         trial.deserialize(bytes(snapshot))
+        # Legacy analysis snapshots may predate the optional event tables.
+        from .fluctuations import create_tables
+        create_tables(trial)
+        # Exact rival simulations must not peek at sealed national events.
+        trial.execute("UPDATE round_fluctuations SET kind='none',direction=0 WHERE revealed=0 AND kind<>'loan'")
         yield trial
 
 
@@ -1888,12 +1894,13 @@ def _counter_production_offer(conn, round_no, cid, operating, wanted):
     )
     output = group["products"]
     factor = float(get_setting(conn, "patent_factor", .70)) ** int(row["patents"])
+    cost_wave = fluctuation_factor(conn, "cost", round_no)
     ma, qi = operating["ma_index"], operating["qi_index"]
     per_group = (
         group["workers"] * (row["worker_salary"] * 3 + get_setting(conn, "worker_training_cost", 0.) + ma)
         + group["engineers"] * (row["engineer_salary"] * 3 + get_setting(conn, "engineer_training_cost", 0.) + ma)
-        + group["components"] * (row["component_material"] * factor + row["component_storage"])
-        + output * (row["product_material"] * factor + row["product_storage"] + qi)
+        + group["components"] * cost_wave * (row["component_material"] * factor + row["component_storage"])
+        + output * ((row["product_material"] * factor + row["product_storage"]) * cost_wave + qi)
     )
     batches = min(math.ceil(wanted / output), int(operating["cash_pre_sales"] * .80 // max(1., per_group)))
     if batches <= 0:
@@ -2338,7 +2345,7 @@ def _submit_bots(
         if int(row["is_disruptor_bot"] or 0)
     ] if super_mode else []
     floor_lock_company_id = min(disruptor_ids, default=0)
-    markets = [dict(row) for row in all_rows(conn, "SELECT * FROM market_config ORDER BY city")]
+    markets = markets_for_round(conn, round_no)
     if not bots or not markets:
         return 0
 
@@ -2618,7 +2625,7 @@ def _submit_bots(
         home_market = next((market for market in markets if market["city"] == home), markets[0])
         loan_change = 0.0
         if super_mode:
-            loan_ceiling = loan_ceiling_for_round(round_no, home_market, global_max_loan)
+            loan_ceiling = loan_ceiling_for_round(round_no, home_market, global_max_loan, conn=conn)
             loan_change = available_loan_limit(
                 current_company_net_assets(conn, bot),
                 loan_threshold,
@@ -5749,7 +5756,7 @@ def rebalance_super_bot_decisions(conn: sqlite3.Connection, round_no: int) -> in
         )
         if missing and int(missing["n"]) > 0:
             raise ValueError("仍有玩家或 Bot 未提交，暂不能进行联合复算。")
-        markets = [dict(row) for row in all_rows(conn, "SELECT * FROM market_config ORDER BY city")]
+        markets = markets_for_round(conn, round_no)
         if not markets:
             return 0
         _rebalance_super_bot_production(conn, round_no, markets)

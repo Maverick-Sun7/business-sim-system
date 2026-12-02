@@ -291,6 +291,7 @@ def configure_ai_training_roster(
     # An explicit roster rebuild is a clean waiting-room operation. It leaves
     # KDS/settings intact but removes every prior team-owned artifact.
     for table in (
+        "round_fluctuations",
         "round_bonuses",
         "round_snapshots",
         "market_round_stats",

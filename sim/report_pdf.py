@@ -213,6 +213,7 @@ def build_round_report_pdf(
     def notes(lines: list[str]) -> list[Paragraph]:
         return [Paragraph(f"• {escape(_safe_text(item))}", note) for item in lines]
 
+    wave = report.get("fluctuation")
     metrics = report.get("key_metrics", {})
     finance = report.get("finance", {})
     hr = report.get("human_resources", {})
@@ -354,6 +355,13 @@ def build_round_report_pdf(
         Spacer(1, 3 * mm), section("Finance"),
         make_table(finance_rows, [54, 34, 37, 32, 38], font_size=6.6,
                    alignments={1: "RIGHT", 2: "RIGHT", 3: "RIGHT", 4: "RIGHT"}, row_padding=4.7),
+        *notes([f"National fluctuation: {wave['kind']} {wave['direction'] * 10:+d}%. Results carry forward."] if wave else []),
+        *([Spacer(1, 2 * mm), section("Market Observations"),
+           make_table([["Market", "Market Size", "Final Average Price"]] +
+                      [[row["city"], _num(row["market_size"]), _money(row["average_price"])]
+                       for row in report["market_observations"]], [65, 65, 65],
+                      alignments={1: "RIGHT", 2: "RIGHT"})]
+          if report.get("market_observations") else []),
         Spacer(1, 3.5 * mm), section("Human Resources"),
         make_table(human_rows, [39, 19, 16, 18, 16, 19, 18, 24, 26], font_size=6.15,
                    alignments={1: "RIGHT", 2: "RIGHT", 3: "RIGHT", 4: "RIGHT", 5: "RIGHT", 6: "RIGHT", 7: "RIGHT", 8: "RIGHT"}, row_padding=4.4),

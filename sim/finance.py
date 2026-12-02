@@ -29,10 +29,12 @@ def build_finance_ledger(report: dict[str, Any]) -> list[dict[str, Any]]:
     loan = _amount(finance, "loan_change")
     layoff_debt = _amount(finance, "layoff_debt")
     quit_debt = _amount(finance, "quit_penalty_debt")
+    training_debt = _amount(finance, "training_debt")
+    transport_debt = _amount(finance, "transport_debt")
     interest = _amount(finance, "interest")
     debt = float(finance.get(
         "starting_debt",
-        _amount(metrics, "debt") - loan - layoff_debt - quit_debt - interest,
+        _amount(metrics, "debt") - loan - layoff_debt - quit_debt - training_debt - transport_debt - interest,
     ) or 0.0)
 
     rows: list[dict[str, Any]] = []
@@ -53,7 +55,7 @@ def build_finance_ledger(report: dict[str, Any]) -> list[dict[str, Any]]:
     append("engineer_wages", "Engineers salary cost", "工程师工资", -_amount(finance, "engineer_wages"))
     append("layoff", "Layoff compensation", "裁员费用", -_amount(finance, "layoff_cash", "layoff"), layoff_debt)
     append("quit_penalty", "Quit compensation", "离职补偿", -_amount(finance, "quit_penalty_cash", "quit_penalty"), quit_debt)
-    append("training", "Employee training cost", "培训费用", -_amount(finance, "training"))
+    append("training", "Employee training cost", "培训费用", -_amount(finance, "training_cash", "training"), training_debt)
     append("component_material", "Components material cost", "零件材料", -_amount(finance, "component_material", "materials"))
     append("component_storage", "Components storage cost", "零件仓储", -_amount(finance, "component_storage", "storage"))
     append("product_material", "Products material cost", "产品材料", -_amount(finance, "product_material"))
@@ -64,9 +66,12 @@ def build_finance_ledger(report: dict[str, Any]) -> list[dict[str, Any]]:
     append("management", "Management investment", "管理投入", -_amount(finance, "management"))
     revenue = _amount(metrics, "sales_revenue") if "sales_revenue" in metrics else _amount(finance, "sales_revenue")
     append("sales_revenue", "Sales revenue", "销售收入", revenue)
-    # Match settle_round: revenue, then research, transport, reports, and tax.
-    append("research", "Research investment", "研发投入", -_amount(finance, "research"))
-    append("transport", "Transportation cost", "跨城运输", -_amount(finance, "transport"))
+    # Legacy reports paid research first; preserve their historical cash path.
+    if "transport_cash" not in finance:
+        append("research", "Research investment", "研发投入", -_amount(finance, "research"))
+    append("transport", "Transportation cost", "跨城运输", -_amount(finance, "transport_cash", "transport"), transport_debt)
+    if "transport_cash" in finance:
+        append("research", "Research investment", "研发投入", -_amount(finance, "research"))
     append("market_reports", "Market report cost", "市场报告", -_amount(finance, "market_reports"))
     append("interest", "Debt interest", "贷款利息", 0.0, interest)
     append("tax", "Tax deduction", "税费", -_amount(finance, "tax"))
