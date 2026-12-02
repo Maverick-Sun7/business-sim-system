@@ -3,11 +3,43 @@ from __future__ import annotations
 
 import math
 import random
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 
 KINDS = {
     'cost': '成本波动', 'salary': '平均工资波动', 'loan': '最高贷款波动',
     'market_size': '市场大小波动', 'average_price': '市场均价波动',
 }
+
+
+_SUPER_BOT_ROUND = ContextVar("super_bot_fluctuation_round", default=None)
+
+
+@contextmanager
+def super_bot_foresight(round_no):
+    """Read this round's locked event in an isolated calculation scope only.
+
+    Never reveal it in SQLite: player/ordinary-Bot requests and concurrent
+    threads retain their normal information boundary, including after errors.
+    """
+    token = _SUPER_BOT_ROUND.set(int(round_no))
+    try:
+        yield
+    finally:
+        _SUPER_BOT_ROUND.reset(token)
+
+
+def knows_current_event(round_no):
+    return int(round_no) > 1 and _SUPER_BOT_ROUND.get() == int(round_no)
+
+
+def with_super_bot_foresight(function):
+    @wraps(function)
+    def calculate(conn, round_no, *args, **kwargs):
+        with super_bot_foresight(round_no):
+            return function(conn, round_no, *args, **kwargs)
+    return calculate
 
 
 def create_tables(conn):
@@ -72,6 +104,7 @@ def factor(conn, kind, round_no, *, actual=False):
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='round_fluctuations'"
     ).fetchone():
         return 1.0
+    actual = actual or knows_current_event(round_no)
     rows = conn.execute('SELECT round_no,kind,direction,revealed FROM round_fluctuations WHERE round_no<=? AND kind=? ORDER BY round_no', (round_no, kind))
     return math.prod(1.0 + .1 * int(row['direction']) for row in rows
                      if (row['round_no'] < round_no and row['revealed'])

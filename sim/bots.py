@@ -35,7 +35,8 @@ from .cpi import (
     prepare_city_cpi_for_company,
     prepare_investment_average_prices,
 )
-from .fluctuations import markets_for_round, factor as fluctuation_factor
+from .fluctuations import (markets_for_round, factor as fluctuation_factor,
+                           knows_current_event, with_super_bot_foresight)
 from .db import all_rows, effective_employee_count, employee_count, get_setting, now_iso, one
 from .engine import (
     available_loan_limit, current_company_net_assets, effective_research_probability,
@@ -43,7 +44,7 @@ from .engine import (
 )
 
 
-BOT_API_VERSION = 58
+BOT_API_VERSION = 59
 _SUPER_BOT_SUBMISSION_LOCK = threading.Lock()
 _FORECAST_POOL_LOCK = threading.Lock()
 _FORECAST_POOL: ProcessPoolExecutor | None = None
@@ -1622,8 +1623,11 @@ def _bot_trial_database(conn: sqlite3.Connection):
         # Legacy analysis snapshots may predate the optional event tables.
         from .fluctuations import create_tables
         create_tables(trial)
-        # Exact rival simulations must not peek at sealed national events.
-        trial.execute("UPDATE round_fluctuations SET kind='none',direction=0 WHERE revealed=0 AND kind<>'loan'")
+        # Super Bot trials know only their current locked draw. Ordinary
+        # forecasts and all future rounds keep the normal information limit.
+        for event in trial.execute("SELECT round_no FROM round_fluctuations WHERE revealed=0 AND kind<>'loan'").fetchall():
+            if not knows_current_event(event['round_no']):
+                trial.execute("UPDATE round_fluctuations SET kind='none',direction=0 WHERE round_no=?", (event['round_no'],))
         yield trial
 
 
@@ -5694,6 +5698,7 @@ def _submit_super_bot_decisions_locked(
     )
 
 
+@with_super_bot_foresight
 def submit_super_bot_decisions(
     conn: sqlite3.Connection,
     round_no: int,
@@ -5744,6 +5749,7 @@ def finalize_super_bot_decisions(conn: sqlite3.Connection, round_no: int) -> int
         return total
 
 
+@with_super_bot_foresight
 def rebalance_super_bot_decisions(conn: sqlite3.Connection, round_no: int) -> int:
     """Finish a split submission after every team's decision has been saved."""
     with _SUPER_BOT_SUBMISSION_LOCK:

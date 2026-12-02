@@ -197,6 +197,23 @@ class SuperBotActualBudgetTest(unittest.TestCase):
                         'No mixed cheap/premium city proposal was actually forecast')
 
 
+    def test_current_cost_wave_is_budgeted_before_super_production(self):
+        from sim import fluctuations
+        self.db.set_setting(self.conn, 'national_fluctuations_enabled', 1)
+        self.conn.execute("UPDATE rounds SET status='waiting' WHERE round_no=5")
+        fluctuations.save_plans(self.conn, [dict(round_no=5, kind='cost', direction=1)])
+        self.conn.execute("UPDATE rounds SET status='open' WHERE round_no=5")
+        fluctuations.prepare_round(self.conn, 5)
+        base = dict(self.db.one(self.conn, "SELECT * FROM market_config WHERE city='广州'"))
+        decision, city, result, report = self.plan_and_settle(12_000_000)
+        self.assertGreater(decision['production_volume'], 0)
+        self.assertEqual(result['produced'], decision['production_volume'])
+        for requested, paid in (('management_investment', 'management'), ('quality_investment', 'quality')):
+            self.assertAlmostEqual(decision[requested], report['finance'][paid])
+        self.assertAlmostEqual(city['marketing_investment'], report['finance']['marketing'])
+        self.assertAlmostEqual(report['production']['component_material_unit_price'], base['component_material'] * 1.1)
+        self.assertAlmostEqual(report['production']['product_storage_unit_price'], base['product_storage'] * 1.1)
+
 
 if __name__ == "__main__":
     unittest.main()

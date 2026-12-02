@@ -46,7 +46,7 @@ if (
     or not hasattr(_db_module, "prepare_first_round_after_test")
     or getattr(_cpi_module, "CPI_API_VERSION", 0) < 7
     or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 17
-    or getattr(_bots_module, "BOT_API_VERSION", 0) < 58
+    or getattr(_bots_module, "BOT_API_VERSION", 0) < 59
     or getattr(_ai_training_module, "AI_TRAINING_API_VERSION", 0) < 2
 ):
     importlib.invalidate_caches()
@@ -70,7 +70,7 @@ if getattr(_genius_module, "GENIUS_API_VERSION", 0) < 5:
 
 from sim.bots import finalize_super_bot_decisions, submit_bot_decisions
 from sim import remote_worker as _remote_worker_module
-if getattr(_remote_worker_module, "REMOTE_API_VERSION", 0) < 8:
+if getattr(_remote_worker_module, "REMOTE_API_VERSION", 0) < 9:
     importlib.invalidate_caches()
     importlib.reload(_remote_worker_module)
 from sim.remote_worker import (
@@ -924,7 +924,7 @@ def render_login() -> None:
               <div class="login-brand"><span>ASIA</span> BUSINESS SIMULATION</div>
               <div class="login-welcome">WELCOME</div>
               <div class="login-subtitle">全新商业挑战 · 多城市经营决策系统</div>
-              <div class="login-subtitle">2026.12.03 · 国赛正式版 N1</div>
+              <div class="login-subtitle">2026.12.03 · 国赛正式版 N2</div>
               <div class="sim-visual" aria-hidden="true">
                 <div class="sim-board"></div>
                 <div class="sim-token one">¥</div>
@@ -3635,7 +3635,7 @@ def main() -> None:
         }
         with st.sidebar:
             st.markdown("## ABS · Bot 本地版")
-            st.caption("2026.12.03 国赛正式版 N1 · 本机多核运算")
+            st.caption("2026.12.03 国赛正式版 N2 · 本机多核运算")
             page = st.radio("导航", list(pages), label_visibility="collapsed", key="local_navigation")
         pages[page]()
         if not _running_under_app_test():

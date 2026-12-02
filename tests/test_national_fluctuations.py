@@ -177,3 +177,63 @@ class NationalFluctuationTests(unittest.TestCase):
         row=dict(zip(data['round_fluctuations']['columns'],data['round_fluctuations']['rows'][0]))
         self.assertEqual(row['kind'],'none');self.assertEqual(row['direction'],0)
         self.assertEqual(db.one(self.conn,'SELECT kind FROM round_fluctuations')[0],'salary')
+
+    def test_super_foresight_updates_cost_forecasts_without_public_reveal(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from sim.bots import _bot_trial_database
+        self.begin(2, 'cost', 1)
+        # Even a pre-drawn future round must stay outside this round's scope.
+        wave.prepare_round(self.conn, 4)
+        public = engine.preview_round_operations(self.conn, 2)[1]
+        before = self.conn.serialize()
+        with wave.super_bot_foresight(2):
+            self.assertAlmostEqual(wave.markets_for_round(self.conn, 2)[0]['component_material'], 11)
+            self.assertFalse(wave.knows_current_event(4))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertFalse(pool.submit(wave.knows_current_event, 2).result())
+            forecast = engine.preview_round_operations(self.conn, 2)[1]
+            self.assertLess(forecast['cash_pre_sales'], public['cash_pre_sales'])
+            with _bot_trial_database(self.conn) as trial:
+                engine.settle_round(trial, 2)
+                report = json.loads(db.one(trial, 'SELECT report_json FROM results WHERE company_id=1 AND round_no=2')[0])
+                self.assertAlmostEqual(report['production']['component_material_unit_price'], 11)
+                self.assertAlmostEqual(forecast['cash_pre_sales'], report['finance']['cash_before_sales'])
+                self.assertEqual(db.one(trial, 'SELECT kind FROM round_fluctuations WHERE round_no=4')[0], 'none')
+        self.assertEqual(before, self.conn.serialize())
+        self.assertEqual(wave.markets_for_round(self.conn, 2)[0]['component_material'], 10)
+        self.assertEqual(db.one(self.conn, 'SELECT revealed FROM round_fluctuations WHERE round_no=2')[0], 0)
+        with self.assertRaises(RuntimeError):
+            with wave.super_bot_foresight(2):
+                raise RuntimeError('analysis failed')
+        self.assertFalse(wave.knows_current_event(2))
+
+    def test_super_entry_points_scope_foresight_and_restore_public_access(self):
+        from sim import bots
+        self.begin(2, 'cost', 1)
+        def inspect(*args, **kwargs):
+            self.assertAlmostEqual(wave.factor(self.conn, 'cost', 2), 1.1)
+            return 1
+        with patch.object(bots, '_submit_super_bot_decisions_locked', inspect):
+            self.assertEqual(bots.submit_super_bot_decisions(self.conn, 2), 1)
+        with patch.object(bots, '_rebalance_super_bot_production', inspect):
+            self.assertEqual(bots.rebalance_super_bot_decisions(self.conn, 2), 0)
+        self.assertEqual(wave.factor(self.conn, 'cost', 2), 1)
+
+    def test_super_remote_snapshot_contains_current_draw_only_and_hashes_it(self):
+        from sim import remote_worker as remote
+        self.begin(2, 'cost', 1)
+        wave.prepare_round(self.conn, 4)
+        self.conn.commit()
+        request = remote.create_remote_request(self.conn, 2, company_id=1)
+        state = remote.decode_snapshot(request)
+        self.assertNotIn('fluctuation_plans', state)
+        data = state['round_fluctuations']
+        rows = {r['round_no']: r for r in (dict(zip(data['columns'], row)) for row in data['rows'])}
+        self.assertEqual(rows[2]['kind'], 'cost')
+        self.assertEqual(rows[2]['direction'], 1)
+        self.assertEqual(rows[2]['revealed'], 0)
+        self.assertEqual(rows[4]['kind'], 'none')
+        old_hash = remote._job_fingerprints(self.conn, 2)
+        self.conn.execute('UPDATE round_fluctuations SET direction=-1 WHERE round_no=2')
+        self.assertNotEqual(old_hash, remote._job_fingerprints(self.conn, 2))
+        self.assertNotEqual(request['snapshot_hash'], remote._snapshot(self.conn, super_bot_round=2)[1])

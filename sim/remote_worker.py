@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .defaults import DEFAULT_SETTINGS
 
 PROTOCOL = 2
-REMOTE_API_VERSION = 8
+REMOTE_API_VERSION = 9
 TABLES = ("settings", "companies", "employee_cohorts", "market_config", "rounds",
           "decisions", "city_decisions", "agents", "results", "city_results", "market_round_stats", "round_fluctuations")
 _LOCK = threading.Lock()
@@ -159,7 +159,7 @@ def _json(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
-def _state(conn: sqlite3.Connection) -> dict:
+def _state(conn: sqlite3.Connection, *, super_bot_round: int | None = None) -> dict:
     """Only computation inputs: no login hashes, backups or deployment secrets."""
     state = {}
     for table in TABLES:
@@ -172,9 +172,11 @@ def _state(conn: sqlite3.Connection) -> dict:
         if table == "settings":
             records = [r for r in records if r[columns.index("key")] in DEFAULT_SETTINGS]
         if table == "round_fluctuations":
-            # A remote Bot receives only observed history and the visible loan cap.
+            # Only authenticated Super Bot jobs receive the current locked draw;
+            # generic snapshots still expose observations and the loan cap only.
             for record in records:
-                if not record[columns.index("revealed")] and record[columns.index("kind")] != "loan":
+                if (not record[columns.index("revealed")] and record[columns.index("kind")] != "loan"
+                        and record[columns.index("round_no")] != super_bot_round):
                     record[columns.index("kind")] = "none"
                     record[columns.index("direction")] = 0
         # Build a fresh DB on the worker; removed secrets cannot survive in
@@ -183,12 +185,12 @@ def _state(conn: sqlite3.Connection) -> dict:
     return state
 
 
-def _snapshot(conn: sqlite3.Connection) -> tuple[bytes, str]:
+def _snapshot(conn: sqlite3.Connection, *, super_bot_round: int | None = None) -> tuple[bytes, str]:
     own_transaction = not conn.in_transaction
     if own_transaction:
         conn.execute("BEGIN")
     try:
-        raw = _json(_state(conn))
+        raw = _json(_state(conn, super_bot_round=super_bot_round))
     finally:
         if own_transaction:
             conn.rollback()
@@ -209,7 +211,7 @@ def _job_fingerprints(conn: sqlite3.Connection, round_no: int) -> tuple[str, str
     if own_transaction:
         conn.execute("BEGIN")
     try:
-        state = _state(conn)
+        state = _state(conn, super_bot_round=round_no)
         fingerprint_state = dict(state, calculation_revision=calculation_revision())
         round_data = state.get("rounds")
         if round_data:
@@ -273,7 +275,7 @@ def create_remote_request(conn: sqlite3.Connection, round_no: int, *, phase: str
     _check_round(conn, round_no)
     if phase not in ("bot", "rebalance") or (phase == "bot" and company_id is None):
         raise RemoteWorkerError("无效的远程计算阶段")
-    raw, fingerprint = _snapshot(conn)
+    raw, fingerprint = _snapshot(conn, super_bot_round=round_no)
     return {"protocol": PROTOCOL, "calculation_revision": calculation_revision(),
             "request_id": uuid.uuid4().hex, "snapshot_hash": fingerprint,
             "snapshot_b64": base64.b64encode(gzip.compress(raw, compresslevel=6, mtime=0)).decode(),
@@ -360,7 +362,7 @@ def apply_remote_result(conn: sqlite3.Connection, request: dict, result: dict,
     try:
         round_no = int(request["round_no"])
         _check_round(conn, round_no)
-        if _snapshot(conn)[1] != request["snapshot_hash"]:
+        if _snapshot(conn, super_bot_round=round_no)[1] != request["snapshot_hash"]:
             raise RemoteWorkerError("分析期间玩家、管理员或轮次数据已改变，保留现有决策，请重新分析未完成的 Bot。")
         allowed_ids = (
             [int(request["company_id"])]
