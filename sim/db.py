@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import math
+import multiprocessing
 import os
 import secrets
 import sqlite3
@@ -18,7 +19,8 @@ from .defaults import DEFAULT_MARKETS, DEFAULT_SETTINGS, GLOBAL_SETTING_LABELS
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_PATH = Path(os.environ.get("SIM_DB_PATH", BASE_DIR / "data" / "sim.db"))
-DB_API_VERSION = 13
+LOCAL_BOT_ONLY = os.environ.get("SIM_LOCAL_BOT_ONLY") == "1"
+DB_API_VERSION = 15
 OBOS_PRESET_NAME = "25人OBOS"
 SMALL_FIELD_PRESET_NAME = "3人2000场"
 KDS_SETTING_FIELDS = {key: label for key, label in GLOBAL_SETTING_LABELS.items()
@@ -133,10 +135,15 @@ def _validate_kds_snapshot(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 1:
         raise ValueError("不支持的 KDS 文件版本。")
     settings, markets = payload.get("settings"), payload.get("markets")
+    # Existing exported presets predate the optional salary trial setting.
+    if isinstance(settings, dict) and "cpi_ma_salary_exponent" not in settings:
+        settings = {**settings, "cpi_ma_salary_exponent": DEFAULT_SETTINGS["cpi_ma_salary_exponent"]}
     if not isinstance(settings, dict) or set(settings) != set(KDS_SETTING_FIELDS):
         raise ValueError("KDS 全局参数不完整或包含未知字段，请使用本系统导出的预设 JSON。")
     settings = {key: _kds_number(settings[key], label, integer=type(DEFAULT_SETTINGS[key]) is int)
                 for key, label in KDS_SETTING_FIELDS.items()}
+    if settings["cpi_ma_salary_exponent"] > 4.0:
+        raise ValueError("MA 工资修正强度必须在 0 到 4 之间。")
     positive = ("component_workers", "component_hours", "product_engineers", "product_hours",
                 "components_per_product", "loan_asset_threshold")
     if any(settings[key] <= 0 for key in positive):
@@ -204,7 +211,7 @@ def _seed_kds_presets(conn: sqlite3.Connection) -> None:
             save_kds_preset(conn, name, payload)
 
 
-def apply_kds_preset(conn: sqlite3.Connection, name: str) -> None:
+def apply_kds_preset(conn: sqlite3.Connection, name: str, *, rebuild_bot_roster: bool = False) -> None:
     conn.execute("BEGIN IMMEDIATE")
     stored = one(conn, "SELECT payload_json FROM kds_presets WHERE name=?", (name,))
     if stored is None:
@@ -216,15 +223,21 @@ def apply_kds_preset(conn: sqlite3.Connection, name: str) -> None:
         "SELECT 1 FROM city_results LIMIT 1", "SELECT 1 FROM market_round_stats LIMIT 1",
     )):
         raise ValueError("只能在开赛前套用预设；当前比赛或已有决策不会被覆盖。")
+    if rebuild_bot_roster and one(conn, "SELECT 1 FROM companies WHERE is_bot=0 LIMIT 1"):
+        raise ValueError("只允许为全 Bot 阵容重新选择主场。")
     cities = {row["city"] for row in payload["markets"]}
     homes = {row["city"] for row in payload["markets"] if row["home_enabled"]}
     unavailable = {row["home_city"] for row in all_rows(
         conn, "SELECT DISTINCT home_city FROM companies WHERE home_city IS NOT NULL AND home_city<>''"
     )} - homes
-    if unavailable:
+    if unavailable and not rebuild_bot_roster:
         raise ValueError(f"已有队伍选择了预设不支持的主场：{'、'.join(sorted(unavailable))}。请先调整这些主场。")
-    if {row["city"] for row in all_rows(conn, "SELECT DISTINCT city FROM agents UNION SELECT DISTINCT city FROM city_decisions")} - cities:
+    if (not rebuild_bot_roster and {row["city"] for row in all_rows(conn, "SELECT DISTINCT city FROM agents UNION SELECT DISTINCT city FROM city_decisions")} - cities):
         raise ValueError("有 Agent 或城市决策仍关联被移除的城市，未套用预设。")
+    if rebuild_bot_roster and (not homes or one(conn, "SELECT 1 FROM city_decisions LIMIT 1")):
+        raise ValueError("套用预设需要至少一个可选主场，且不能有已保存的城市决策。")
+    if rebuild_bot_roster:
+        conn.execute("DELETE FROM agents")
     prior_cash = get_setting(conn, "initial_cash", DEFAULT_SETTINGS["initial_cash"])
     for key, value in payload["settings"].items():
         set_setting(conn, key, value)
@@ -238,6 +251,15 @@ def apply_kds_preset(conn: sqlite3.Connection, name: str) -> None:
     conn.executemany("DELETE FROM market_config WHERE city=?", [(row["city"],) for row in all_rows(
         conn, "SELECT city FROM market_config") if row["city"] not in cities])
     conn.execute("UPDATE companies SET cash=? WHERE cash=?", (payload["settings"]["initial_cash"], prior_cash))
+    if rebuild_bot_roster:
+        ranked_homes = ranked_bot_home_cities(conn)
+        regular_homes = sorted(homes)
+        strong_homes = ranked_homes or regular_homes
+        for company in all_rows(conn, "SELECT id,is_super_bot,bot_profile FROM companies ORDER BY id"):
+            pool = strong_homes if company["is_super_bot"] else regular_homes
+            home = pool[int(company["bot_profile"] or 0) % len(pool)]
+            conn.execute("UPDATE companies SET home_city=? WHERE id=?", (home, company["id"]))
+            conn.execute("INSERT INTO agents(company_id,city,count) VALUES(?,?,1)", (company["id"], home))
 
 
 def init_db() -> None:
@@ -488,7 +510,7 @@ def init_db() -> None:
             )
         _seed_kds_presets(conn)
         count = one(conn, "SELECT COUNT(*) AS n FROM companies")
-        if count and int(count["n"]) == 0:
+        if not LOCAL_BOT_ONLY and count and int(count["n"]) == 0:
             initial_cash = float(DEFAULT_SETTINGS["initial_cash"])
             for index in range(1, 5):
                 conn.execute(
@@ -921,9 +943,8 @@ def reset_competition(conn: sqlite3.Connection) -> None:
     ):
         if bool(company["is_bot"]) and homes:
             home_pool = ranked_super_homes if bool(company["is_super_bot"]) and ranked_super_homes else homes
-            # Keep Super Bots diverse without assigning them to weak homes:
-            # rotate only through the strongest third of the live KDS ranking.
-            pool_size = max(1, math.ceil(len(home_pool) / 3)) if bool(company["is_super_bot"]) else len(home_pool)
+            # Only opening-output and unit-cost winners are eligible for SB.
+            pool_size = len(home_pool)
             home = home_pool[int(company["bot_profile"] or 0) % pool_size]
             conn.execute(
                 "UPDATE companies SET name=?,home_city=?,setup_submitted_at=?,cash=?,debt=0,patents=0,research_balance=0,"
@@ -942,66 +963,37 @@ def reset_competition(conn: sqlite3.Connection) -> None:
 
 
 def ranked_bot_home_cities(conn: sqlite3.Connection) -> list[str]:
-    """Rank KDS homes by production cost and transport-adjusted market size."""
-    markets = [dict(row) for row in all_rows(
-        conn,
-        "SELECT * FROM market_config WHERE home_enabled=1 ORDER BY city",
-    )]
+    """Opening-efficient homes: most fundable output and lowest factory cost.
+
+    First-round credit is the home's full KDS amount. Market population is
+    not a reason to assign a strong player to a more expensive factory.
+    """
+    from fractions import Fraction
+    markets = [dict(row) for row in all_rows(conn,
+        "SELECT * FROM market_config WHERE home_enabled=1 ORDER BY city")]
     if not markets:
         return []
-    worker_need = float(get_setting(conn, "component_workers", 3))
-    worker_hours = float(get_setting(conn, "component_hours", 7))
-    engineer_need = float(get_setting(conn, "product_engineers", 4))
-    engineer_hours = float(get_setting(conn, "product_hours", 14))
-    component_need = max(1.0, float(get_setting(conn, "components_per_product", 7)))
-    transport = max(0.0, float(get_setting(conn, "transport_cost", 0)))
-    scored: list[dict[str, float | str]] = []
+    components = Fraction(str(get_setting(conn, "components_per_product", 7)))
+    workers = (Fraction(str(get_setting(conn, "component_workers", 3)))
+               * Fraction(str(get_setting(conn, "component_hours", 7))) * components / 504)
+    engineers = (Fraction(str(get_setting(conn, "product_engineers", 4)))
+                 * Fraction(str(get_setting(conn, "product_hours", 14))) / 504)
+    products = math.lcm(workers.denominator, engineers.denominator)
+    worker_count, engineer_count = int(workers*products), int(engineers*products)
+    training = (worker_count*float(get_setting(conn,"worker_training_cost",0))
+                + engineer_count*float(get_setting(conn,"engineer_training_cost",0)))
+    cash = max(0.,float(get_setting(conn,"initial_cash",15_000_000)))
+    scored = []
     for market in markets:
-        component_labor = (
-            worker_need * worker_hours / 504.0
-            * float(market["worker_initial_salary"]) * 3.0
-        )
-        product_labor = (
-            engineer_need * engineer_hours / 504.0
-            * float(market["engineer_initial_salary"]) * 3.0
-        )
-        unit_cost = (
-            component_need * (
-                float(market["component_material"])
-                + float(market["component_storage"])
-                + component_labor
-            )
-            + float(market["product_material"])
-            + float(market["product_storage"])
-            + product_labor
-        )
-        market_size = max(1.0, float(market["population"]) * float(market["penetration"]))
-        scored.append({"city": str(market["city"]), "cost": unit_cost, "size": market_size})
-    costs = [float(row["cost"]) for row in scored]
-    sizes = [math.log1p(float(row["size"])) for row in scored]
-    cost_span = max(costs) - min(costs)
-    size_span = max(sizes) - min(sizes)
-    typical_cost = sorted(costs)[len(costs) // 2]
-    # When transport is expensive, a large home market avoids more outbound
-    # freight. With little/no transport, production cost remains dominant.
-    size_weight = min(0.72, transport / max(1.0, typical_cost + transport))
-    for row, logged_size in zip(scored, sizes):
-        cost_score = (
-            (max(costs) - float(row["cost"])) / cost_span
-            if cost_span > 1e-9 else 1.0
-        )
-        size_score = (
-            (logged_size - min(sizes)) / size_span
-            if size_span > 1e-9 else 1.0
-        )
-        row["score"] = cost_score * (1.0 - size_weight) + size_score * size_weight
-    return [
-        str(row["city"])
-        for row in sorted(
-            scored,
-            key=lambda row: (-float(row["score"]), float(row["cost"]), -float(row["size"]), str(row["city"])),
-        )
-    ]
+        group_cost = (worker_count*float(market["worker_initial_salary"])*3
+            + engineer_count*float(market["engineer_initial_salary"])*3 + training
+            + float(components)*products*(float(market["component_material"])+float(market["component_storage"]))
+            + products*(float(market["product_material"])+float(market["product_storage"])))
+        output = math.floor((cash+max(0.,float(market["max_loan"])))/max(.01,group_cost))*products
+        scored.append((str(market["city"]), output, group_cost/products))
+    most = min(scored,key=lambda row:(-row[1],row[2],row[0]))
+    cheapest = min(scored,key=lambda row:(row[2],-row[1],row[0]))
+    return list(dict.fromkeys((most[0],cheapest[0])))
 
 
 def delete_company(conn: sqlite3.Connection, company_id: int) -> None:
@@ -1108,4 +1100,8 @@ def restore_database_bytes(payload: bytes) -> None:
     init_db()
 
 
-init_db()
+# Spawned forecast workers import the application to resolve their task. They
+# only calculate snapshots; initializing the shared database here would race
+# with the application's active transaction and can exhaust the worker pool.
+if multiprocessing.current_process().name == "MainProcess":
+    init_db()

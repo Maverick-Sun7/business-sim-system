@@ -251,7 +251,7 @@ class SettlementSmokeTest(unittest.TestCase):
                 settle_round(conn, 1)
                 first = json.loads(db.one(conn, "SELECT report_json FROM results WHERE company_id=? AND round_no=1", (companies[0]["id"],))["report_json"])
                 self.assertAlmostEqual(first["finance"]["loan_base_net_assets"], 13_000_000)
-                self.assertAlmostEqual(first["finance"]["loan_limit"], 5_200_000)
+                self.assertAlmostEqual(first["finance"]["loan_limit"], 6_000_000)
                 self.assertAlmostEqual(first["finance"]["loan_change"], 5_000_000)
                 self.assertAlmostEqual(first["key_metrics"]["debt"], 7_210_000)
 

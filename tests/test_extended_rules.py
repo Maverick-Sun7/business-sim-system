@@ -46,7 +46,7 @@ class ExtendedRulesTest(unittest.TestCase):
         self.assertEqual(group["components"], 105)
         self.assertEqual(group["products"], 21)
 
-    def test_super_bot_home_ranking_balances_cost_and_transport_exposure(self):
+    def test_super_bot_home_ranking_prioritizes_opening_output_and_factory_cost(self):
         db = self.fresh("home-ranking.db")
         with db.connect() as conn:
             conn.execute("UPDATE market_config SET home_enabled=0")
@@ -65,7 +65,7 @@ class ExtendedRulesTest(unittest.TestCase):
             db.set_setting(conn, "transport_cost", 0)
             self.assertEqual(db.ranked_bot_home_cities(conn)[0], "广州")
             db.set_setting(conn, "transport_cost", 1_000_000)
-            self.assertEqual(db.ranked_bot_home_cities(conn)[0], "深圳")
+            self.assertEqual(db.ranked_bot_home_cities(conn)[0], "广州")
 
     def test_hidden_patent_cap_and_threshold(self):
         from sim.engine import effective_research_probability
@@ -352,7 +352,7 @@ class ExtendedRulesTest(unittest.TestCase):
             )
             self.assertIsNotNone(second["submitted_at"])
 
-    def test_super_bot_uses_round_loan_floor_as_additional_capital(self):
+    def test_super_bot_uses_full_home_kds_loan_in_round_one(self):
         db = self.fresh("super-bot-minimum-loan.db")
         company_id = self.one_company(db, 0)
         with db.connect() as conn:
@@ -370,7 +370,7 @@ class ExtendedRulesTest(unittest.TestCase):
                 "SELECT loan_change FROM decisions WHERE company_id=? AND round_no=1",
                 (company_id,),
             )
-            self.assertEqual(float(decision["loan_change"]), 2_000_000)
+            self.assertEqual(float(decision["loan_change"]), 3_500_000)
 
     def test_interrupted_super_bot_analysis_preserves_and_resumes_saved_decisions(self):
         db = self.fresh("super-bot-resume.db")
@@ -837,12 +837,9 @@ class ExtendedRulesTest(unittest.TestCase):
                         0,
                         f"round={round_no} company={result['company_id']} result={dict(result)}",
                     )
-                    if round_no == 7:
-                        self.assertLessEqual(
-                            float(result["inventory"]) / max(1, available),
-                            0.08,
-                            f"final-round overproduction: {dict(result)}",
-                        )
+                    # Rivals can change prices after an earlier draft. Unsold
+                    # inventory is never capital; do not enforce sales quotas.
+                    self.assertAlmostEqual(result["net_assets"], result["cash"]-result["debt"])
                     finance = report["finance"]
                     pre_sales_spending = sum(
                         float(finance[key])

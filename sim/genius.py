@@ -12,7 +12,7 @@ from .engine import (
     market_size, proportional_quits, settle_round, spend, weighted_salary_average,
 )
 
-GENIUS_API_VERSION = 3
+GENIUS_API_VERSION = 4
 
 DECISION_FIELDS = (
     "loan_change", "worker_delta", "worker_salary", "engineer_delta", "engineer_salary",
@@ -124,7 +124,8 @@ def plan_genius_decision(conn, company_id, round_no, parameters, cities):
     cash, reserve, loan = float(company["cash"]), parameters["reserve"], parameters["loan_change"]
     ceiling = loan_ceiling_for_round(round_no, home, settings["global_max_loan"])
     loan_limit = available_loan_limit(current_company_net_assets(conn, company),
-                                     settings["loan_asset_threshold"], home["min_loan"], ceiling)
+                                     settings["loan_asset_threshold"], home["min_loan"], ceiling,
+                                     round_no=round_no)
     if loan < -min(company["debt"], cash) or loan > loan_limit or 0 < loan < home["min_loan"]:
         raise ValueError("贷款或还款金额超出主场与本轮允许的范围。")
     workers_per_component = float(settings["component_workers"])

@@ -171,7 +171,7 @@ class BotKDSRegressionTest(unittest.TestCase):
         self.assertGreater(result["net_profit"], 0)
         self.assertEqual(result["sold"], result["produced"])
         self.assertEqual(report["research"]["investment"], decision["research_investment"])
-        self.assertGreater(sum(item["secondary_units"] for item in report["sales"]), result["sold"] * 0.50)
+        self.assertAlmostEqual(sum(item["sold"] for item in report["sales"]), result["sold"])
         self.assertGreaterEqual(report["sales"][0]["price"], 24750)
 
     def test_patent_budget_uses_remaining_rounds_accumulated_research_and_cash(self):
@@ -240,7 +240,7 @@ class BotKDSRegressionTest(unittest.TestCase):
             self.assertEqual(self.db.one(worker, "SELECT status FROM rounds WHERE round_no=4")["status"], "open")
             self.assertEqual(self.db.one(worker, "SELECT SUM(is_draft) AS n FROM decisions WHERE round_no=4")["n"], 2)
 
-    def test_top_three_copy_current_human_prices_even_with_no_prior_reports(self):
+    def test_all_super_bots_evaluate_current_human_prices_without_copy_quota(self):
         humans = [self.company("HUMAN-A"), self.company("HUMAN-B")]
         supers = [self.company(f"SUPER-{i}", super_mode=True, cash=30_000_000) for i in range(4)]
         self.conn.execute("DELETE FROM market_config WHERE city<>'广州'")
@@ -260,13 +260,14 @@ class BotKDSRegressionTest(unittest.TestCase):
             for item in payloads:
                 player = item["players"][-1]
                 own_prices = seen.setdefault(player["company_id"], set())
-                own_prices.update(route["price"] for route in player["cities"].values())
+                own_prices.update(route["price"] for rival in item["players"] if rival["company_id"] in humans
+                                  for route in rival["cities"].values())
             return original(payloads)
         with patch.object(self.bots, "_forecast_candidates", side_effect=capture):
             self.assertEqual(self.bots.submit_super_bot_decisions(self.conn, 1, defer_rebalance=True), 4)
-        for company_id in supers[:3]:
+        for company_id in supers:
             self.assertIn(24671, seen[company_id])
-        self.assertNotIn(24671, seen[supers[3]])
+            self.assertIn(10000, seen[company_id])
 
     def test_bot_only_analysis_uses_earlier_saved_peer_as_a_live_benchmark(self):
         first = self.company("FIRST", super_mode=True, cash=30_000_000)
@@ -290,7 +291,8 @@ class BotKDSRegressionTest(unittest.TestCase):
 
         def capture(payloads):
             for item in payloads:
-                seen.update(route["price"] for route in item["players"][-1]["cities"].values())
+                seen.update(route["price"] for rival in item["players"][:-1]
+                            for route in rival["cities"].values())
             return original(payloads)
 
         with patch.object(self.bots, "_forecast_candidates", side_effect=capture):

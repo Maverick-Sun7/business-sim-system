@@ -51,6 +51,17 @@ class LocalLauncherTest(unittest.TestCase):
         self.assertIn("不会闪退", instructions)
         self.assertIn("已保留原有地址", script)
 
+    def test_downloaded_worker_contains_all_current_strategy_dependencies(self):
+        from sim.local_launcher import build_local_worker_launcher_zip
+        with tempfile.TemporaryDirectory() as directory, zipfile.ZipFile(io.BytesIO(build_local_worker_launcher_zip("test"))) as archive:
+            archive.extractall(directory)
+            result = subprocess.run([sys.executable, "-I", "-c",
+                "import sys;sys.path.insert(0,sys.argv[1]);from sim import bots;"
+                "from sim import ordinary_bots;from sim.remote_worker import calculation_revision;"
+                "assert calculation_revision()['bot'] >= 57", str(Path(directory)/"worker_payload")],
+                cwd=directory, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_health_check_rejects_stale_or_wrong_services(self):
         from sim.local_launcher import build_local_worker_launcher_zip
         from sim.remote_worker import PROTOCOL, calculation_revision

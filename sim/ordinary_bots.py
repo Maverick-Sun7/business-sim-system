@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from .bot_market_forecast import forecast_market_sales
-from .cpi import agent_mi_benefit, investment_price_factor
+from .cpi import agent_mi_benefit, investment_price_factor, salary_ma_multiplier
 from .db import now_iso
 from .defaults import DEFAULT_SETTINGS
 from .engine import market_size, proportional_quits
@@ -402,9 +402,18 @@ def submit_ordinary_decisions(conn: sqlite3.Connection, round_no: int) -> int:
         key = int(bot['id'])
         plan = _build_plan(bot, slots[key], settings, group, markets, previous.get(key, {}), last_routes, agents, cohorts, traffic, field_size, official_round)
         plans[key] = plan
-        routes, budget, *_ = plan
+        routes, budget, _, wages, *_ = plan
+        home = markets[str(bot['home_city'])]
+        hr = json.loads(previous.get(key, {}).get('report_json') or '{}').get('human_resources', {})
+        ma_multiplier = salary_ma_multiplier(
+            budget.workers, budget.engineers, *wages,
+            float(hr.get('average_worker_salary') or home['worker_initial_salary']),
+            float(hr.get('average_engineer_salary') or home['engineer_initial_salary']),
+            exponent=float(settings.get('cpi_ma_salary_exponent', 1.0)),
+        )
         old_stock = int(bot['product_inventory'])
         players.append({'company_id': key, 'available': old_stock + budget.units,
+                        'ma_multiplier': ma_multiplier,
                         'ma_index': budget.ma / max(1, budget.headcount), 'qi_index': budget.qi / max(1., old_stock * 1.2 + budget.units),
                         'cities': {city: {'agents': routes[city].agents, 'marketing': routes[city].marketing, 'price': routes[city].price}
                                    if city in routes else {'agents': agents.get((key, city), 0), 'marketing': 0.,
@@ -417,8 +426,17 @@ def submit_ordinary_decisions(conn: sqlite3.Connection, round_no: int) -> int:
             other_routes[key][city] = {'agents': agents.get((key, city), 0), 'marketing': route['marketing'], 'price': route['price']}
     for key in sorted(other_routes):
         old = previous[key]
+        hr = json.loads(old.get('report_json') or '{}').get('human_resources', {})
+        historical_multiplier = salary_ma_multiplier(
+            hr.get('workers', 0), hr.get('engineers', 0),
+            hr.get('worker_salary', 0), hr.get('engineer_salary', 0),
+            hr.get('average_worker_salary', 0), hr.get('average_engineer_salary', 0),
+            exponent=float(settings.get('cpi_ma_salary_exponent', 1.0)),
+        )
         players.append({'company_id': key, 'available': int(old['sold']) + int(old['inventory']),
-                        'ma_index': old['ma_index'], 'qi_index': old['qi_index'], 'cities': other_routes[key]})
+                        'ma_index': old['ma_index'], 'qi_index': old['qi_index'],
+                        'ma_multiplier': historical_multiplier,
+                        'cities': other_routes[key]})
     predictions = forecast_market_sales(players=players, markets=list(markets.values()),
                                         ma_large_threshold=float(settings['cpi_ma_large_threshold']),
                                         price_power=int(settings['cpi_price_power']), max_iterations=1)['companies']

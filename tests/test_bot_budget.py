@@ -46,20 +46,7 @@ class SuperBotActualBudgetTest(unittest.TestCase):
                 (company_id, role, count),
             )
         self.conn.execute("INSERT INTO agents(company_id,city,count) VALUES(?,'广州',1)", (company_id,))
-        original_selector = self.bots._select_empirical_super_candidate
-
-        def selected_plan(*args, **kwargs):
-            candidate = dict(original_selector(*args, **kwargs) or {})
-            # Isolate the application boundary: a normalized candidate may
-            # omit the severance bill from these larger existing cohorts.
-            candidate.update({
-                "groups": 20, "ma": 8000, "qi": 3000,
-                "marketing": {0: 0.0}, "price_ratio": 0.8,
-            })
-            return candidate
-
-        with patch.object(self.bots, "_select_empirical_super_candidate", side_effect=selected_plan):
-            self.bots.submit_super_bot_decisions(self.conn, 5, defer_rebalance=True)
+        self.bots.submit_super_bot_decisions(self.conn, 5, defer_rebalance=True)
         self.bots.finalize_super_bot_decisions(self.conn, 5)
         decision = dict(self.db.one(self.conn, "SELECT * FROM decisions WHERE company_id=? AND round_no=5", (company_id,)))
         city = dict(self.db.one(self.conn, "SELECT * FROM city_decisions WHERE company_id=? AND round_no=5", (company_id,)))
@@ -74,8 +61,11 @@ class SuperBotActualBudgetTest(unittest.TestCase):
         self.assertEqual(decision["production_volume"] % 72, 0)
         self.assertEqual(result["produced"], decision["production_volume"])
         self.assertGreater(report["finance"]["layoff"], 0)
-        self.assertAlmostEqual(report["production"]["ma_index"], 8000)
-        self.assertAlmostEqual(report["production"]["qi_index"], 3000)
+        hr = report["human_resources"]
+        self.assertAlmostEqual(report["production"]["ma_index"],
+                               decision["management_investment"] / max(1, hr["workers"] + hr["engineers"]))
+        self.assertAlmostEqual(report["production"]["qi_index"], decision["quality_investment"] /
+                               max(1, report["production"]["old_products"] * 1.2 + result["produced"]))
         for requested, paid in (("management_investment", "management"), ("quality_investment", "quality")):
             self.assertAlmostEqual(decision[requested], report["finance"][paid])
         self.assertAlmostEqual(city["marketing_investment"], report["finance"]["marketing"])
@@ -137,7 +127,7 @@ class SuperBotActualBudgetTest(unittest.TestCase):
                 })
         self.assertEqual(outputs[0], outputs[1])
 
-    def test_early_all_super_undercut_is_saved_at_the_price_used_by_search(self):
+    def test_exact_city_quote_is_saved_even_when_coarse_ratio_differs(self):
         cursor = self.conn.execute(
             "INSERT INTO companies(code,name,password_hash,home_city,cash,is_bot,"
             "is_super_bot,setup_submitted_at,created_at) "
@@ -145,20 +135,20 @@ class SuperBotActualBudgetTest(unittest.TestCase):
             (self.db.now_iso(), self.db.now_iso()),
         )
         company_id = int(cursor.lastrowid)
-        original_selector = self.bots._select_empirical_super_candidate
+        original_selector = self.bots.select_balanced_candidate
         chosen_quotes = []
 
         def undercut(*args, **kwargs):
             forecasts = [row for row in args[0] if "广州" in row.get("resolved_city_prices", {})]
             if not forecasts:
                 return original_selector(*args, **kwargs)
-            candidate = dict(min(forecasts, key=lambda row: row["resolved_city_prices"]["广州"]))
+            candidate = min(forecasts, key=lambda row: row["resolved_city_prices"]["广州"])
             chosen_quotes.append(candidate["resolved_city_prices"]["广州"])
             # A coarse search label must not override the exact city quote.
             candidate["price_ratio"] = 1.
             return candidate
 
-        with patch.object(self.bots, "_select_empirical_super_candidate", side_effect=undercut):
+        with patch.object(self.bots, "select_balanced_candidate", side_effect=undercut):
             self.bots.submit_super_bot_decisions(self.conn, 1, defer_rebalance=True)
         decision = self.db.one(self.conn, "SELECT * FROM decisions WHERE company_id=? AND round_no=1", (company_id,))
         city = self.db.one(self.conn, "SELECT * FROM city_decisions WHERE company_id=? AND round_no=1", (company_id,))
@@ -186,27 +176,26 @@ class SuperBotActualBudgetTest(unittest.TestCase):
         ).lastrowid
         for city in ("广州", "深圳"):
             self.conn.execute("INSERT INTO agents(company_id,city,count) VALUES(?,?,3)", (company_id, city))
-        select = self.bots._select_empirical_super_candidate
-        checked = []
+        forecast = self.bots._forecast_candidates
+        evaluated = []
 
-        def inspect(candidates, *args, **kwargs):
-            pure = [c for c in candidates if c.get("low_pool_probe")]
-            self.assertTrue(pure)
-            self.assertTrue(any(c["groups"] > 0 and c["predicted_sold"] > 0 for c in pure))
-            self.assertTrue(all(c["ma"] == c["qi"] == c["marketing_total"] == 0. for c in pure))
-            hybrids = [c for c in candidates if c.get("split_price_pool") and c["marketing_total"] > 0.]
-            self.assertTrue(hybrids)
-            for candidate in hybrids:
-                cheap, = candidate["split_price_pool"]
-                premium, = set(candidate["resolved_city_prices"]) - {cheap}
-                self.assertLess(candidate["resolved_city_prices"][cheap], 20000)
-                self.assertGreater(candidate["resolved_city_prices"][premium], 20000)
-            checked.append(True)
-            return select(candidates, *args, **kwargs)
+        def inspect(payloads):
+            evaluated.extend(player for payload in payloads for player in payload["players"]
+                             if player["company_id"] == company_id)
+            return forecast(payloads)
 
-        with patch.object(self.bots, "_select_empirical_super_candidate", side_effect=inspect):
+        with patch.object(self.bots, "_forecast_candidates", side_effect=inspect):
             self.bots.submit_super_bot_decisions(self.conn, 5, defer_rebalance=True)
-        self.assertEqual(checked, [True])
+        pure = [row for row in evaluated if row['available'] > 0
+                and row['ma_index'] == row['qi_index'] == 0
+                and all(route['marketing'] == 0 for route in row['cities'].values())]
+        self.assertTrue(pure, 'No pure price-pool proposal was actually forecast')
+        self.assertTrue(any(min(route['price'] for route in row['cities'].values()) < 20000
+                            for row in pure))
+        self.assertTrue(any(min(route['price'] for route in row['cities'].values()) < 20000
+                            < max(route['price'] for route in row['cities'].values()) for row in evaluated),
+                        'No mixed cheap/premium city proposal was actually forecast')
+
 
 
 if __name__ == "__main__":

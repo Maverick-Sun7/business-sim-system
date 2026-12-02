@@ -3,18 +3,32 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import multiprocessing
 import os
+import pickle
 import random
 import sqlite3
 import threading
+from copy import deepcopy
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
 from typing import Any, Callable
 
+from .bot_balanced_strategy import (price_pool_share, price_investment_profiles,
+                                    response_fields, select_balanced_candidate, tactical_neighbors)
 from .bot_joint_pricing import JointPriceTarget, solve_joint_prices
 from .bot_market_forecast import forecast_market_sales
+from .bot_decision_coach import (
+    future_material_exposure, marginal_mi_amounts, rival_response_fields,
+    select_response_resilient,
+)
+from .bot_mi_strategy import (
+    leader_mi_preference, mi_city_pressure_bids, mi_expansion_bids,
+    prefer_leading_mi, realized_mi_capture,
+)
 from .cpi import (
     PRICE_CPI_TOTAL,
+    salary_ma_multiplier,
     allocate_city_cpi,
     allocate_city_cpi_for_company,
     investment_average_prices,
@@ -28,7 +42,7 @@ from .engine import (
 )
 
 
-BOT_API_VERSION = 44
+BOT_API_VERSION = 57
 _SUPER_BOT_SUBMISSION_LOCK = threading.Lock()
 _FORECAST_POOL_LOCK = threading.Lock()
 _FORECAST_POOL: ProcessPoolExecutor | None = None
@@ -46,7 +60,31 @@ def super_bot_analysis_order(
 
 def _forecast_candidate_task(payload: dict[str, Any]) -> dict[str, Any]:
     """Pickle-safe exact forecast task for local multi-core workers."""
-    return forecast_market_sales(**payload)
+    # Strategy scoring reads all allocation totals, but not explanatory
+    # thresholds and layer dictionaries. The public forecast still includes
+    # those by default, and all numerical calculations remain identical.
+    return forecast_market_sales(**{**payload, "include_breakdown": False})
+
+
+def _forecast_batch_task(batch):
+    common, rivals, candidates = batch
+    if rivals is None:
+        return [_forecast_candidate_task(payload) for payload in candidates]
+    return [_forecast_candidate_task({**common, 'players': [*rivals, own]})
+            for own in candidates]
+
+
+def _pack_forecast_batch(payloads):
+    first = payloads[0]
+    rivals = first.get('players', [])[:-1]
+    common = {key: value for key, value in first.items() if key != 'players'}
+    if first.get('players') and all(
+        payload.get('players') and payload['players'][:-1] == rivals
+        and {key: value for key, value in payload.items() if key != 'players'} == common
+        for payload in payloads
+    ):
+        return common, rivals, [payload['players'][-1] for payload in payloads]
+    return {}, None, payloads
 
 
 def _forecast_candidates(
@@ -60,30 +98,51 @@ def _forecast_candidates(
     """
     if not payloads:
         return []
+    # Exact batch-local memoization. Full input bytes include KDS, all rivals,
+    # available stock, numerical tolerances and price exponents. No state can
+    # leak across later Bots or administrative edits.
+    seen, unique, positions = {}, [], []
+    for payload in payloads:
+        key = pickle.dumps(payload, protocol=5)
+        if key not in seen:
+            seen[key] = len(unique)
+            unique.append(payload)
+        positions.append(seen[key])
     try:
         workers = max(1, min(12, int(os.environ.get("SUPER_BOT_PARALLEL_WORKERS", "1"))))
     except (TypeError, ValueError):
         workers = 1
-    if workers <= 1 or len(payloads) <= 1:
-        return [_forecast_candidate_task(payload) for payload in payloads]
+    workload = sum(len(payload.get('players', ())) * len(payload.get('markets', ()))
+                   for payload in unique)
+    def restore(results):
+        used = set()
+        output = []
+        for index in positions:
+            output.append(deepcopy(results[index]) if index in used else results[index])
+            used.add(index)
+        return output
+    if workers <= 1 or len(unique) <= 1 or workload < 20_000:
+        return restore([_forecast_candidate_task(payload) for payload in unique])
     global _FORECAST_POOL
     try:
         with _FORECAST_POOL_LOCK:
             if _FORECAST_POOL is None:
-                _FORECAST_POOL = ProcessPoolExecutor(max_workers=workers)
+                _FORECAST_POOL = ProcessPoolExecutor(
+                    max_workers=workers, mp_context=multiprocessing.get_context('spawn'),
+                )
             pool = _FORECAST_POOL
-        chunksize = max(1, len(payloads) // max(1, workers * 2))
-        return list(pool.map(
-            _forecast_candidate_task,
-            payloads,
-            chunksize=chunksize,
-        ))
+        chunksize = max(1, math.ceil(len(unique) / max(1, workers * 2)))
+        batches = [_pack_forecast_batch(unique[start:start + chunksize])
+                   for start in range(0, len(unique), chunksize)]
+        results = [forecast for batch in pool.map(_forecast_batch_task, batches)
+                   for forecast in batch]
+        return restore(results)
     except Exception:
         with _FORECAST_POOL_LOCK:
             if _FORECAST_POOL is not None:
                 _FORECAST_POOL.shutdown(wait=False, cancel_futures=True)
                 _FORECAST_POOL = None
-        return [_forecast_candidate_task(payload) for payload in payloads]
+        return restore([_forecast_candidate_task(payload) for payload in unique])
 
 BOT_PLANS = (
     {"production": 350, "ma": 1340, "markets": 1, "agents": 2, "research": 1_500_000},
@@ -381,6 +440,36 @@ def _disruptor_coverable_cities(
     return coverable
 
 
+def _saturated_secondary_confidences(candidate, own_forecast, own_cities, markets,
+                                     saturated_cities, ma_large_threshold):
+    """Discount only saturated, unbacked investment-secondary speculation.
+
+    This is a planner risk policy, never a settlement eligibility change.
+    Genuine price competition, threshold-qualified investment and expansion
+    markets keep their full existing treatment, regardless of move order.
+    """
+    confidence = {}
+    for market in markets:
+        city = str(market['city'])
+        if city not in saturated_cities or city not in own_cities:
+            continue
+        route = own_cities[city]
+        qi_large = max(0.0, float(market['max_price']) / 50.0)
+        mi_large = qi_large * max(0.0, float(market['market_size'])) * .20 / 1.5 / 2.0
+        ma = max(0.0, float(candidate.get('ma', 0.0)))
+        qi = max(0.0, float(candidate.get('qi', 0.0)))
+        mi = max(0.0, float(route.get('marketing', 0.0))) * (1.0 + max(0, int(route.get('agents', 0))) * .10)
+        backed = any(value > 0.0 and value + 1e-12 >= line * .5
+                     for value, line in ((ma, ma_large_threshold), (qi, qi_large), (mi, mi_large)))
+        if backed or float(own_forecast.get('price', {}).get(city, 0.0)) > 1e-9:
+            continue
+        primary = max(0.0, float(own_forecast.get('primary', {}).get(city, 0.0)))
+        secondary = max(0.0, float(own_forecast.get('secondary', {}).get(city, 0.0)))
+        if secondary > primary and secondary > 1.0:
+            confidence[city] = .10
+    return confidence
+
+
 def _apply_super_settlement_forecast(
     candidate: dict[str, Any],
     own_forecast: dict[str, Any],
@@ -394,6 +483,7 @@ def _apply_super_settlement_forecast(
     tax_rate: float,
     starting_assets: float,
     secondary_confidence: float = 1.0,
+    secondary_confidence_by_city: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Score a Super Bot plan from settlement sales, including redistribution.
 
@@ -409,11 +499,15 @@ def _apply_super_settlement_forecast(
     confidence = min(1.0, max(0.0, float(secondary_confidence)))
     primary_by_city = own_forecast.get("primary", {})
     secondary_by_city = own_forecast.get("secondary", {})
-    if confidence < 1.0 and primary_by_city:
+    city_confidence = {
+        city: min(confidence, max(0.0, float((secondary_confidence_by_city or {}).get(city, 1.0))))
+        for city in secondary_by_city
+    }
+    if (confidence < 1.0 or any(value < 1.0 for value in city_confidence.values())) and primary_by_city:
         sold_units = {
             str(city): (
                 max(0.0, float(primary_by_city.get(city, 0.0)))
-                + confidence * max(0.0, float(secondary_by_city.get(city, 0.0)))
+                + city_confidence.get(city, confidence) * max(0.0, float(secondary_by_city.get(city, 0.0)))
             )
             for city in set(primary_by_city) | set(secondary_by_city)
         }
@@ -445,7 +539,10 @@ def _apply_super_settlement_forecast(
     risk_profit = risk_pre_tax - max(0.0, risk_pre_tax * resolved_tax_rate)
     visible_capacity = max(0.0, float(own_forecast.get("visible_total", 0.0)))
     raw_secondary_capacity = max(0.0, float(own_forecast.get("secondary_total", 0.0)))
-    secondary_capacity = raw_secondary_capacity * confidence
+    secondary_capacity = (sum(max(0.0, float(units)) * city_confidence.get(city, confidence)
+                              for city, units in secondary_by_city.items())
+                          if secondary_by_city and secondary_confidence_by_city
+                          else raw_secondary_capacity * confidence)
     effective_capacity = visible_capacity + secondary_capacity
     available = max(0, int(candidate_available))
     candidate.update({
@@ -458,6 +555,7 @@ def _apply_super_settlement_forecast(
         "secondary_capacity": secondary_capacity,
         "raw_secondary_capacity": raw_secondary_capacity,
         "secondary_confidence": confidence,
+        "secondary_confidence_by_city": dict(secondary_confidence_by_city or {}),
         "effective_capacity": effective_capacity,
         "sell_ratio": predicted_sold / max(1, available),
         "coverage": effective_capacity / max(1, available),
@@ -480,22 +578,23 @@ def _select_empirical_super_candidate(
     rival_benchmark: float | None = None,
     race_for_first: bool = False,
     peer_field: bool = False,
+    relative_competition: bool = False,
 ) -> dict[str, Any] | None:
-    """Choose the plan with the largest relative advantage in the live field.
+    """Select a funded plan; ordinary Super Bots maximize net-profit advantage.
 
-    Profiles still diversify the candidate grid, rival presets and tie-breaks,
-    but may no longer choose a passive plan merely to remain individually safe.
-    A plan may accept a large own loss when its forecast denial of rival revenue
-    is even larger. Cash affordability remains a hard constraint in candidate
-    construction; solvency is deliberately not one here.
+    Compare the strongest remaining rival, not aggregate lost sales. A lower
+    own profit is acceptable when the own-versus-rival profit gap improves.
+    Candidate construction enforces the available cash budget.
     """
     valid = [
         candidate for candidate in candidates
         if math.isfinite(float(candidate.get("predicted_profit", -math.inf)))
-        and (not peer_field or not candidate.get("rival_seed") or float(candidate.get("sell_ratio", 0.0)) >= .96)
+        and (relative_competition or not peer_field or not candidate.get("rival_seed") or float(candidate.get("sell_ratio", 0.0)) >= .96)
     ]
     if not valid:
         return None
+    if relative_competition:
+        return select_balanced_candidate(valid)
     if race_for_first:
         contenders = [row for row in valid if "first_place_gap" in row
                       and float(row.get("risk_profit", -math.inf)) >= 0.]
@@ -634,9 +733,11 @@ def _profitable_patent_budget(
     available: int, projected_cash: float, reserve: float, risk_profit: float,
     amount_25: float, amount_75: float, hidden_cap: float, hidden_multiplier: float,
     buffer: float, patent_factor: float, tax_rate: float,
+    future_material_spend: float | None = None,
 ) -> float:
     """Buy only funded R&D whose expected future material savings pay back."""
-    if remaining_rounds <= 0 or sold <= 0 or material_spend <= 0 or patent_factor >= 1:
+    if (remaining_rounds <= 0 or sold <= 0 or patent_factor >= 1
+            or (future_material_spend is None and material_spend <= 0)):
         return 0.0
     minimum = max(0., amount_75 * hidden_multiplier + buffer)
     high = max(minimum, amount_75 * 2.)
@@ -648,7 +749,9 @@ def _profitable_patent_budget(
     throughput = min(1., sold / max(1., available))
     growth = 1.45 if throughput >= .92 and remaining_rounds >= 3 else 1.
     horizon = sum(growth ** min(step, 2) / 1.12 ** step for step in range(1, remaining_rounds+1))
-    saving = material_spend * throughput * (1. - patent_factor) * horizon
+    exposure = (material_spend * throughput * horizon if future_material_spend is None
+                else max(0., float(future_material_spend)))
+    saving = exposure * (1. - patent_factor)
     best_budget, best_gain = 0., 0.
     for total in sorted({minimum, high} if projected_cash >= high * 5 else {minimum}):
         spend = max(0., total - balance)
@@ -1049,6 +1152,7 @@ def _forecast_submitted_market(
             "company_id": company_id,
             "available": state["available"],
             "ma_index": state["ma_index"],
+            "ma_multiplier": state["ma_multiplier"],
             "qi_index": state["qi_index"],
             "cities": {},
         }
@@ -1400,351 +1504,109 @@ def _rebalance_super_bot_production(
     round_no: int,
     markets: list[dict[str, Any]],
 ) -> None:
-    """Reconcile mixed-field joint CPI without erasing chosen aggression."""
-    worker_need = float(get_setting(conn, "component_workers", 3))
-    worker_hours = float(get_setting(conn, "component_hours", 7))
-    engineer_need = float(get_setting(conn, "product_engineers", 4))
-    engineer_hours = float(get_setting(conn, "product_hours", 14))
-    component_need = max(1, int(round(get_setting(conn, "components_per_product", 7))))
-    group = _balanced_production_group(
-        worker_need, worker_hours, engineer_need, engineer_hours, component_need,
-    )
-    worker_training = float(get_setting(conn, "worker_training_cost", 0))
-    engineer_training = float(get_setting(conn, "engineer_training_cost", 0))
-    add_agent_cost = float(get_setting(conn, "agent_add_cost", 300000))
-    remove_agent_cost = float(get_setting(conn, "agent_remove_cost", 100000))
-    transportation_cost = max(0.0, float(get_setting(conn, "transport_cost", 0)))
-    patent_factor = float(get_setting(conn, "patent_factor", 0.70))
-    growth = float(get_setting(conn, "market_growth", 1.10))
-    total_rounds = max(1, int(get_setting(conn, "total_rounds", 5)))
-    ma_large_threshold = max(1.0, float(get_setting(conn, "cpi_ma_large_threshold", 1300)))
-    ma_index_ceiling = ma_large_threshold * (8000.0 / 1300.0)
-    official_round = 1 if round_no < 0 else round_no
+    """Let completed-field competitors compare profitable, resilient replies.
 
-    market_by_city = {str(market["city"]): market for market in markets}
-    home_by_company = {
-        int(row["id"]): str(row["home_city"] or "")
-        for row in all_rows(conn, "SELECT id,home_city FROM companies WHERE is_super_bot=1")
-    }
-    all_bot_field = not bool(one(conn, "SELECT 1 FROM companies WHERE is_bot=0 LIMIT 1"))
-    contest_round = official_round >= (min(4, total_rounds) if all_bot_field else 4)
-    all_super_field = not bool(one(
-        conn, "SELECT 1 FROM companies WHERE is_super_bot=0 LIMIT 1",
-    ))
-    explore_growth = (
-        not all_super_field and official_round >= 4
-        and not _all_markets_near_capacity(conn, round_no, markets, threshold=0.95)
-    )
-    ranked = all_rows(conn,
-        "SELECT c.id FROM companies c LEFT JOIN results r ON r.company_id=c.id "
-        "AND r.round_no=(SELECT MAX(round_no) FROM results WHERE round_no>=1 AND round_no<?) "
-        "WHERE c.is_super_bot=1 ORDER BY r.net_assets IS NULL,r.net_assets DESC,c.id",
-        (max(1, round_no),))
-    preserve_ids = _competitive_super_attackers(
-        [int(row["id"]) for row in ranked], official_round=round_no,
-        total_rounds=total_rounds,
-        markets_saturated=_all_markets_near_capacity(conn, round_no, markets),
-    )
-    if round_no >= 1 and official_round >= max(1, total_rounds - 1):
-        preserve_ids.update(
-            int(row["id"])
-            for row in all_rows(
-                conn,
-                "SELECT id FROM companies WHERE is_bot=1 AND is_disruptor_bot=1",
-            )
-        )
-    # Do not run the legacy joint-price quota solver here. Each SB's prices
-    # came from its own exact profit/denial search; reserving low-price shares
-    # for peers would turn competitors into a cartel. The remaining pass only
-    # rechecks affordable production against actual, shared secondary pools.
-
-    # Earlier drafts saw synthetic later peers. Give a squeezed SB a bounded
-    # best-response search against the now complete field BEFORE reducing its
-    # production. It can buy more CPI, focus MI or undercut rather than simply
-    # surrendering market to the last Bot in the analysis order.
-    for attempt in range(2):
-        live = _forecast_submitted_market(conn, round_no, markets)["companies"]
-        squeezed = [
-            int(row["id"]) for row in all_rows(
-                conn, "SELECT id FROM companies WHERE is_super_bot=1 ORDER BY id",
-            )
-            if int(row["id"]) not in preserve_ids
-            and float(live.get(int(row["id"]), {}).get("available", 0.0)) > 0.0
-            and float(live[int(row["id"])]["sold_total"])
-            < float(live[int(row["id"])]["available"]) * 0.90
-        ]
-        if explore_growth and attempt == 0:
-            # A sell-out only proves the current draft was too small to
-            # expose its upside. Give the best-funded sell-outs a bounded
-            # second look after synthetic rivals have been replaced.
-            growers = all_rows(
-                conn, "SELECT c.id,c.cash,d.production_volume FROM companies c "
-                "JOIN decisions d ON d.company_id=c.id AND d.round_no=? "
-                "WHERE c.is_super_bot=1 AND d.is_draft=1 "
-                "ORDER BY c.cash/(1.0+d.production_volume) DESC,c.id",
-                (round_no,),
-            )
-            extra = [
-                int(row["id"]) for row in growers
-                if int(row["id"]) not in preserve_ids and int(row["id"]) not in squeezed
-                and float(live.get(int(row["id"]), {}).get("available", 0.0)) > 0.0
-                and float(live[int(row["id"])]["sold_total"]) >= float(live[int(row["id"])]["available"]) * 0.97
-            ]
-            squeezed.extend(extra[:2])
-        if not squeezed:
-            break
-        for company_id in squeezed:
-            _submit_bots(
-                conn, round_no, True, replace_existing=True,
-                target_ids={company_id}, defer_rebalance=True,
-                use_complete_field=True,
-            )
-
-    if round_no > 0:
-        # Compete for confirmed sales before shrinking stock or tapering MI.
-        # Otherwise a rival with a profitable price reply can lose the very
-        # inventory it needs to take secondary sales away from the leader.
-        preserve_ids.update(_recheck_uncontested_low_prices(conn, round_no, markets, preserve_ids))
-
-    if (
-        not all_super_field
-        and not (all_bot_field and contest_round)
-        and official_round <= max(2, math.ceil(total_rounds * 0.50))
-        and not _all_markets_near_capacity(conn, round_no, markets, threshold=0.60)
-    ):
-        # During a mixed-field unsaturated expansion phase, keep the maximum
-        # affordable complete-group production selected by the search. An
-        # all-Super field still needs the joint pass: every Bot's individually
-        # forecast secondary pool overlaps the others, so treating all of
-        # those provisional shares as simultaneously guaranteed overproduces.
+    Individual searches already compare full-cost production groups and bids.
+    Trimming all bots to last forecast sales, or tapering their investments
+    together, releases demand to peers without checking relative advantage.
+    Replace that adjustment with private, exact-settlement best responses.
+    """
+    if round_no < 1 or one(conn, "SELECT 1 FROM results WHERE round_no=?", (round_no,)):
         return
+    total_rounds = max(1, int(get_setting(conn, "total_rounds", 5)))
+    if round_no >= max(1, total_rounds - 1):
+        _recheck_late_disruptor_drafts(
+            conn, round_no, markets, max(0., float(get_setting(conn, "transport_cost", 0))))
+    # Do not protect peer shares, or accept deliberate own losses to improve
+    # a relative score. The bounded pass also repairs genuinely losing drafts.
+    _recheck_super_relative_competition(conn, round_no)
 
-    # The candidate search has already compared affordable production levels.
-    # This pass may trim newly revealed surplus after simultaneous price
-    # coordination, but it must never expand back to the cash maximum.
-    for _ in range(12):
-        field_forecast = _forecast_submitted_market(conn, round_no, markets)
-        # Production can shrink sharply once the whole field competes for the
-        # same secondary pools. Do not leave newly opened cities behind when
-        # their exact post-redistribution revenue cannot even repay the Agent
-        # opening fee. Closing those routes first also prevents their price or
-        # investment CPI from distorting the next secondary pass.
-        pruned_routes = False
-        for company_id, forecast in field_forecast["companies"].items():
-            if int(company_id) in preserve_ids:
-                continue
-            sold_units = forecast.get("sold_units", {})
-            for route in all_rows(
-                conn,
-                "SELECT cd.city,cd.agent_delta,cd.price FROM city_decisions cd "
-                "JOIN companies c ON c.id=cd.company_id "
-                "WHERE cd.company_id=? AND cd.round_no=? AND c.is_super_bot=1 "
-                "AND cd.agent_delta>0",
-                (int(company_id), round_no),
-            ):
-                city = str(route["city"])
-                units = max(0.0, float(sold_units.get(city, 0.0)))
-                route_revenue = units * max(0.0, float(route["price"] or 0))
-                route_floor = float(route["agent_delta"] or 0) * add_agent_cost
-                if city != home_by_company.get(int(company_id), ""):
-                    route_floor += units * transportation_cost
-                if route_revenue <= route_floor + 1e-9:
-                    conn.execute(
-                        "UPDATE city_decisions SET agent_delta=0,marketing_investment=0 "
-                        "WHERE company_id=? AND round_no=? AND city=?",
-                        (int(company_id), round_no, city),
-                    )
-                    pruned_routes = True
-        if pruned_routes:
-            # Recompute CPI, average prices and both secondary pools from the
-            # changed city set before touching production or investment.
-            continue
 
-        # Production follows the exact units this field can sell after the
-        # category-isolated secondary pass. Visible CPI alone misses legitimate
-        # price-to-price and investment-to-investment redistribution.
-        capacities = {
-            int(company_id): float(result["sold_total"])
-            for company_id, result in field_forecast["companies"].items()
-        }
-        changed = False
-        for row in all_rows(
-            conn,
-            "SELECT c.*,d.loan_change,d.worker_salary,d.engineer_salary,d.worker_delta,d.engineer_delta,"
-            "d.management_investment,d.production_volume,d.quality_investment FROM companies c "
-            "JOIN decisions d ON d.company_id=c.id WHERE c.is_super_bot=1 AND d.round_no=?",
-            (round_no,),
-        ):
-            company_id = int(row["id"])
-            if company_id in preserve_ids:
-                # Keep the chosen prices and MI, even for an attacking bot.
-                # In the final round, however, an obsolete sell-out forecast
-                # must not freeze production when most of it will sit unsold.
-                available = float(field_forecast["companies"].get(company_id, {}).get("available", 0.))
-                if (row["is_disruptor_bot"] or official_round < total_rounds or available <= 0
-                        or capacities.get(company_id, 0.) >= available * .92):
-                    continue
-            home = market_by_city.get(str(row["home_city"]), markets[0])
-            old_products = max(0, int(row["product_inventory"] or 0))
-            old_components = max(0, int(row["component_inventory"] or 0))
-            current_production = max(0, int(row["production_volume"] or 0))
-            current_workers = max(0, employee_count(conn, company_id, "worker") + int(row["worker_delta"] or 0))
-            current_engineers = max(0, employee_count(conn, company_id, "engineer") + int(row["engineer_delta"] or 0))
-            ma_index = float(row["management_investment"] or 0) / max(1, current_workers + current_engineers)
-            qi_index = float(row["quality_investment"] or 0) / max(1.0, old_products * 1.2 + current_production)
-            material_factor = patent_factor ** int(row["patents"] or 0)
-            city_cost = one(
-                conn,
-                "SELECT COALESCE(SUM(CASE WHEN cd.agent_delta>0 THEN cd.agent_delta*? "
-                "WHEN cd.agent_delta<0 THEN -cd.agent_delta*? ELSE 0 END),0) AS agent_cost,"
-                "COALESCE(SUM(cd.marketing_investment),0) AS marketing FROM city_decisions cd "
-                "WHERE cd.company_id=? AND cd.round_no=?",
-                (add_agent_cost, remove_agent_cost, company_id, round_no),
-            )
-            fixed_cost = float(city_cost["agent_cost"] or 0) + float(city_cost["marketing"] or 0)
+def _relative_profit_gap(field, company_id):
+    rivals = [float(row["net_profit"]) for cid, row in field.items() if cid != company_id]
+    return float(field[company_id]["net_profit"]) - max(rivals, default=0.)
 
-            def plan_for(groups: int) -> dict[str, float | int]:
-                production = max(0, int(math.floor(groups * group["products"])))
-                components_to_make = max(0, production * component_need - old_components)
-                worker_required = components_to_make * worker_need * worker_hours / 504.0
-                engineer_required = production * engineer_need * engineer_hours / 504.0
-                worker_delta = _staff_delta(conn, company_id, "worker", round_no, worker_required)
-                engineer_delta = _staff_delta(conn, company_id, "engineer", round_no, engineer_required)
-                workers = max(0, employee_count(conn, company_id, "worker") + worker_delta)
-                engineers = max(0, employee_count(conn, company_id, "engineer") + engineer_delta)
-                staff = workers * float(row["worker_salary"]) * 3 + engineers * float(row["engineer_salary"]) * 3
-                staff += max(0, worker_delta) * worker_training + max(0, engineer_delta) * engineer_training
-                staff += max(0, -worker_delta) * float(row["worker_salary"])
-                staff += max(0, -engineer_delta) * float(row["engineer_salary"])
-                materials = components_to_make * float(home["component_material"]) * material_factor
-                materials += production * float(home["product_material"]) * material_factor
-                storage = max(
-                    0,
-                    old_components + components_to_make - max(old_components, int(row["component_storage_capacity"] or 0)),
-                ) * float(home["component_storage"])
-                storage += max(
-                    0,
-                    old_products + production - max(old_products, int(row["product_storage_capacity"] or 0)),
-                ) * float(home["product_storage"])
-                management = ma_index * max(1, workers + engineers)
-                quality = qi_index * max(1.0, old_products * 1.2 + production)
-                return {
-                    "production": production,
-                    "worker_delta": worker_delta,
-                    "engineer_delta": engineer_delta,
-                    "management": management,
-                    "quality": quality,
-                    "total": fixed_cost + staff + materials + storage + management + quality,
-                }
 
-            total_funds = float(row["cash"]) + max(0.0, float(row["loan_change"] or 0))
-            current_groups = max(
-                0,
-                int(round(current_production / max(group["products"], 1.0))),
-            )
-            sellable = max(0.0, capacities.get(company_id, 0.0))
-            if sellable >= old_products + current_production * 0.97:
-                continue
-            target_new = max(0.0, sellable * 1.02 - old_products)
-            target_groups = min(
-                current_groups,
-                max(0, int(math.ceil(target_new / max(group["products"], 1.0)))),
-            )
-            selected_plan = plan_for(target_groups)
-            if float(selected_plan["total"]) > total_funds + 1e-9:
-                continue
-            if int(selected_plan["production"]) == current_production:
-                continue
-            conn.execute(
-                "UPDATE decisions SET worker_delta=?,engineer_delta=?,management_investment=?,"
-                "production_volume=?,quality_investment=? WHERE company_id=? AND round_no=?",
-                (
-                    selected_plan["worker_delta"], selected_plan["engineer_delta"],
-                    selected_plan["management"], selected_plan["production"],
-                    selected_plan["quality"], company_id, round_no,
-                ),
-            )
-            changed = True
-        # Recalculate against the production changes above. If a Super Bot is
-        # still buying materially more CPI units than it can stock, taper all
-        # three investment indices together. Damping avoids a threshold cliff;
-        # later passes let rivals absorb the released CPI before adjusting
-        # again. MA/QI keep their documented minimum index of 1.
-        capacities = _forecast_submitted_cpi_capacity(conn, round_no, markets)
-        for row in all_rows(
-            conn,
-            "SELECT c.id,c.product_inventory,d.worker_delta,d.engineer_delta,d.management_investment,"
-            "d.production_volume,d.quality_investment FROM companies c JOIN decisions d "
-            "ON d.company_id=c.id WHERE c.is_super_bot=1 AND d.round_no=?",
-            (round_no,),
-        ):
-            company_id = int(row["id"])
-            if company_id in preserve_ids:
-                continue
-            available = max(0.0, float(row["product_inventory"] or 0) + float(row["production_volume"] or 0))
-            capacity = capacities.get(company_id, 0.0)
-            if available <= 0 or capacity <= available * 1.06:
-                continue
-            coverage = capacity / available
-            scale = max(0.18, min(0.96, math.sqrt(1.0 / coverage)))
-            workers = max(0, employee_count(conn, company_id, "worker") + int(row["worker_delta"] or 0))
-            engineers = max(0, employee_count(conn, company_id, "engineer") + int(row["engineer_delta"] or 0))
-            headcount = max(1, workers + engineers)
-            ma_index = float(row["management_investment"] or 0) / headcount
-            qi_denominator = max(
-                1.0,
-                float(row["product_inventory"] or 0) * 1.2 + float(row["production_volume"] or 0),
-            )
-            qi_index = float(row["quality_investment"] or 0) / qi_denominator
-            conn.execute(
-                "UPDATE decisions SET management_investment=?,quality_investment=? "
-                "WHERE company_id=? AND round_no=?",
-                (
-                    max(1.0, ma_index * scale) * headcount,
-                    max(1.0, qi_index * scale) * qi_denominator,
-                    company_id,
-                    round_no,
-                ),
-            )
-            conn.execute(
-                "UPDATE city_decisions SET marketing_investment=marketing_investment*? "
-                "WHERE company_id=? AND round_no=? AND marketing_investment>0",
-                (scale, company_id, round_no),
-            )
-            changed = True
-        if not changed:
+def _checked_competitive_gain(before, after, company_id, *, competition=True):
+    """Own profit is primary; a profitable, measured denial can break a tie."""
+    old=float(before[company_id]['net_profit'])
+    new=float(after[company_id]['net_profit'])
+    if not math.isfinite(new) or (old>=0 and new<0):
+        return -math.inf
+    if new<0:
+        return new-old
+    if (float(before[company_id].get('net_assets',1.))>=0
+            and float(after[company_id].get('net_assets',1.))<0):
+        return -math.inf
+    if not competition:
+        return new-old
+    old_rival=max((float(r['net_profit']) for cid,r in before.items() if cid!=company_id),default=0.)
+    new_rival=max((float(r['net_profit']) for cid,r in after.items() if cid!=company_id),default=0.)
+    pressure=max(-new,min(2.*new,old_rival-new_rival))
+    return new-old+.20*pressure
+
+
+def _recheck_super_relative_competition(conn, round_no):
+    """One bounded profitable response pass, then only newly losing drafts.
+
+    Reuse the small middle/low/premium portfolio instead of rerunning the full
+    legacy grid for every bot twice. Exact settlement checks the saved reply;
+    low-price plans have already been sized under real and following rivals.
+    """
+    if round_no<1 or one(conn,'SELECT 1 FROM results WHERE round_no=?',(round_no,)):
+        return 0
+    eligible={int(row['company_id']) for row in all_rows(conn,
+        'SELECT d.company_id FROM decisions d JOIN companies c ON c.id=d.company_id '
+        'WHERE d.round_no=? AND d.is_draft=1 AND d.submitted_at IS NOT NULL '
+        'AND c.is_bot=1 AND c.is_super_bot=1 AND c.is_disruptor_bot=0',(round_no,))}
+    if not eligible:
+        return 0
+    def settlement(database):
+        return {int(row['company_id']):dict(row) for row in _settle_bot_trial_results(database,round_no)}
+    field=settlement(conn)
+    competition = round_no>1
+    if one(conn,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_round_stats'"):
+        competition = bool(one(conn,
+            'SELECT 1 FROM market_round_stats WHERE round_no=(SELECT MAX(round_no) FROM market_round_stats '
+            'WHERE round_no>=1 AND round_no<?) AND market_size>0 AND player_total_volume>=CAST(market_size AS INTEGER)',
+            (round_no,)))
+        if not competition:
+            market_rows=[dict(row) for row in all_rows(conn,'SELECT * FROM market_config ORDER BY city')]
+            forecast=_forecast_submitted_market(conn,round_no,market_rows,include_inputs=True)
+            competition=any(m['market_size']>0 and sum(p['sold_units'].get(m['city'],0.)
+                for p in forecast['companies'].values())>=max(1,math.floor(m['market_size']))
+                for m in forecast['inputs']['markets'])
+    accepted=0
+    def respond(cid, loss_repair=False):
+        nonlocal field,accepted
+        with _bot_trial_database(conn) as trial:
+            _submit_bots(trial,round_no,True,replace_existing=True,target_ids={cid},
+                         defer_rebalance=True,use_complete_field=True)
+            after=settlement(trial)
+            gain=(_checked_competitive_gain(field,after,cid,competition=competition) if not loss_repair else
+                  float(after[cid]['net_profit'])-float(field[cid]['net_profit']))
+            if not math.isfinite(gain) or gain<=.01:
+                return
+            _save_checked_bot_draft(conn,trial,cid,round_no)
+            conn.commit()
+            field=after
+            accepted+=1
+    # Highest exposure first; don't reserve leader shares or coordinate prices.
+    queue=sorted(eligible,key=lambda cid:(float(field[cid]['net_profit']),cid))
+    for cid in queue:
+        respond(cid)
+    # Later competitors may invalidate an early plan or a previous repair.
+    # Revisit actual losses only, at most twice per affected draft. A fixed
+    # four-bot cap left larger fields with completely unreviewed losers.
+    repairs={cid:0 for cid in eligible}
+    for _ in range(2*len(eligible)):
+        losers=[cid for cid in eligible if repairs[cid]<2 and float(field[cid]['net_profit'])<-.01]
+        if not losers:
             break
-
-    # A joint response may invalidate the sales that funded an early research
-    # plan. Recheck the actual final field; never retain an 8M patent purchase
-    # from a superseded sell-out forecast after production was cut to one group.
-    live = _forecast_submitted_market(conn, round_no, markets)["companies"]
-    funded = preview_round_operations(conn, round_no)
-    for row in all_rows(
-        conn, "SELECT c.id,c.cash,c.home_city,d.loan_change,d.research_investment "
-        "FROM companies c JOIN decisions d ON d.company_id=c.id "
-        "WHERE c.is_super_bot=1 AND d.round_no=? AND d.research_investment>0",
-        (round_no,),
-    ):
-        company_id = int(row["id"])
-        state = funded[company_id]
-        sales = live[company_id].get("sold_units", {})
-        revenue = sum(float(units) * float(state["city_decisions"][city]["price"])
-                      for city, units in sales.items())
-        transport = sum(float(units) * transportation_cost for city, units in sales.items()
-                        if city != str(row["home_city"]))
-        committed = float(row["cash"]) + float(row["loan_change"]) - float(state["cash_pre_sales"])
-        research = float(row["research_investment"])
-        if revenue - transport - committed < research * 1.25:
-            conn.execute(
-                "UPDATE decisions SET research_investment=0 WHERE company_id=? AND round_no=?",
-                (company_id, round_no),
-            )
-
-    if round_no >= 1 and official_round >= max(1, total_rounds - 1):
-        _recheck_late_disruptor_drafts(conn, round_no, markets, transportation_cost)
-    if round_no > 0 and contest_round:
-        _recheck_first_place_draft(conn, round_no)
+        cid=min(losers,key=lambda i:float(field[i]['net_profit']))
+        repairs[cid]+=1
+        respond(cid,loss_repair=True)
+    return accepted
 
 
 @contextmanager
@@ -1790,6 +1652,126 @@ def _settle_bot_trial_results(conn: sqlite3.Connection, round_no: int, *, city_c
         settle_round(settled, round_no)
         return all_rows(settled, "SELECT company_id,net_assets,net_profit,sales_revenue,sold,inventory "
                         "FROM results WHERE round_no=? ORDER BY net_assets DESC,company_id", (round_no,))
+
+
+def _recheck_super_growth_opportunities(conn: sqlite3.Connection, round_no: int,
+                                      excluded_ids: set[int] | None = None) -> int:
+    """Give cash-rich sell-outs a checked competitive reply, including MI.
+
+    Filling the market does not establish that each company's controlled
+    production is optimal. In particular a late bidder may be taking most
+    investment secondary sales while earlier drafts leave capital idle.
+    Reuse the full existing candidate search; never allocate protected shares
+    or force cash spending. A private, exact settlement must improve the
+    responder's own profit before its draft is saved. Two sweeps let earlier
+    responders react to subsequent bids without an unbounded equilibrium loop.
+    """
+    if round_no < 1 or one(conn, "SELECT 1 FROM results WHERE round_no=?", (round_no,)):
+        return 0
+    eligible = {int(row['company_id']) for row in all_rows(
+        conn, "SELECT d.company_id FROM decisions d JOIN companies c ON c.id=d.company_id "
+        "WHERE d.round_no=? AND d.is_draft=1 AND d.submitted_at IS NOT NULL "
+        "AND c.is_bot=1 AND c.is_super_bot=1 AND c.is_disruptor_bot=0", (round_no,))}
+    eligible.difference_update(excluded_ids or set())
+    if not eligible:
+        return 0
+
+    def settlement(database):
+        return {int(row['company_id']): dict(row)
+                for row in _settle_bot_trial_results(database, round_no)}
+
+    field = settlement(conn)
+    accepted = 0
+    # Reuse one real group as the affordability floor, so KDS size and costs
+    # change eligibility automatically (no hard-coded currency/volume limit).
+    for _ in range(2):
+        operations = preview_round_operations(conn, round_no)
+        queue = []
+        for cid in sorted(eligible):
+            state, result = operations[cid], field[cid]
+            available = float(state['available'])
+            cash = float(state['cash_pre_sales'])
+            row = one(conn, "SELECT c.cash,d.loan_change FROM companies c JOIN decisions d "
+                      "ON d.company_id=c.id WHERE c.id=? AND d.round_no=?", (cid, round_no))
+            capital = max(1., float(row['cash']) + float(row['loan_change']))
+            if (float(result['net_profit']) < 0 or cash < capital * .20
+                    or (available > 0 and float(result['sold']) < available * .95)):
+                continue
+            if _counter_production_offer(conn, round_no, cid, state, 1) is not None:
+                queue.append((cash / capital, cash, cid))
+        if not queue:
+            break
+        changed = 0
+        for _, _, cid in sorted(queue, reverse=True):
+            previous = float(field[cid]['net_profit'])
+            # Peers may have changed since the queue was prepared. Search
+            # against the current saved field, not the beginning of the sweep.
+            with _bot_trial_database(conn) as trial:
+                _submit_bots(trial, round_no, True, replace_existing=True,
+                             target_ids={cid}, defer_rebalance=True, use_complete_field=True)
+                after = settlement(trial)
+                if float(after[cid]['net_profit']) <= previous + .01:
+                    continue
+                _save_checked_bot_draft(conn, trial, cid, round_no)
+                conn.commit()
+                field = after
+                changed += 1
+                accepted += 1
+        if not changed:
+            break
+    return accepted
+
+
+def _repair_super_draft_losses(conn: sqlite3.Connection, round_no: int,
+                               intentional_loss_ids: set[int] | None = None) -> int:
+    """Give stale losing drafts a checked best reply to the completed field.
+
+    Do not reserve market shares or cut production by a global quota. Search
+    the existing full pricing/investment/group-cost candidates again, only
+    for losses, and verify actual settlement including research and interest.
+    Repairs happen in private copies and publish one complete improved draft
+    at a time. Interrupting a search preserves every previously saved draft.
+    """
+    excluded = intentional_loss_ids or set()
+    eligible = {int(row['id']) for row in all_rows(
+        conn, 'SELECT id FROM companies WHERE is_bot=1 AND is_super_bot=1')}
+    eligible.difference_update(excluded)
+    if not eligible:
+        return 0
+
+    def settled(database):
+        return {int(row['company_id']): dict(row)
+                for row in _settle_bot_trial_results(database, round_no)}
+
+    field = settled(conn)
+    initial_losers = [cid for cid in eligible if float(field[cid]['net_profit']) < -.01]
+    if not initial_losers:
+        return 0
+    # Adaptive only to actual losses. A few sequential replies can squeeze a
+    # different peer; refresh the whole field after each accepted reply.
+    budget = min(128, max(8, len(eligible) + len(initial_losers) * 3))
+    failures: dict[int, int] = {}
+    repaired = 0
+    for _ in range(budget):
+        losing = [cid for cid in eligible if float(field[cid]['net_profit']) < -.01
+                  and failures.get(cid, 0) < 2]
+        if not losing:
+            break
+        cid = min(losing, key=lambda i: (float(field[i]['net_profit']), i))
+        previous = float(field[cid]['net_profit'])
+        with _bot_trial_database(conn) as trial:
+            _submit_bots(trial, round_no, True, replace_existing=True,
+                         target_ids={cid}, defer_rebalance=True, use_complete_field=True)
+            after = settled(trial)
+            if float(after[cid]['net_profit']) <= previous + .01:
+                failures[cid] = failures.get(cid, 0) + 1
+                continue
+            _save_checked_bot_draft(conn, trial, cid, round_no)
+            conn.commit()
+            field = after
+            failures[cid] = 0
+            repaired += 1
+    return repaired
 
 
 def _price_pool_units(result: dict[str, Any], city: str) -> float:
@@ -1955,8 +1937,6 @@ def _recheck_uncontested_low_prices(conn, round_no, markets, preserve_ids):
     floor = max(.01, float(get_setting(conn, "price_min", 3500.)))
     cap = float(get_setting(conn, "price_max", 25000.))
     final_round = round_no >= int(get_setting(conn, "total_rounds", 5))
-    peer_ids = {int(row["id"]) for row in all_rows(conn,
-        "SELECT id FROM companies WHERE is_bot=1 AND is_super_bot=1 AND is_disruptor_bot=0")} if final_round else set()
     # The joint pass edits the authoritative draft before we get here. SQLite
     # serialization of a deserialized worker database needs those edits saved.
     conn.commit()
@@ -2082,7 +2062,7 @@ def _recheck_uncontested_low_prices(conn, round_no, markets, preserve_ids):
             after = {row["company_id"]: row for row in _settle_bot_trial_results(
                 conn, round_no, city_changes=changes, production=production,
             )}
-            if final_round and not _counter_final_stock_safe(baseline, after, peer_ids):
+            if final_round and not _counter_final_stock_safe(baseline, after, {company_id}):
                 continue
             profit = after[company_id]["net_profit"]
             target_ids = {owner for _, owner, _, _ in focus}
@@ -2644,6 +2624,7 @@ def _submit_bots(
                 loan_threshold,
                 float(home_market.get("min_loan", 0.0)),
                 loan_ceiling,
+                round_no=round_no,
             )
         report = _previous_report(conn, company_id, round_no)
         previous = one(
@@ -2886,6 +2867,7 @@ def _submit_bots(
                 rival_metrics[index].append({
                     "company_id": float(rival["company_id"]),
                     "ma": ma_index,
+                    "ma_multiplier": float(funded["ma_multiplier"]),
                     "qi": qi_index,
                     "mi_effective": mi_effective,
                     "price": float(funded_city["price"]),
@@ -3060,7 +3042,9 @@ def _submit_bots(
             # Super Bots evaluate the full QI range; QI=1 is the effective
             # "closed" candidate and therefore costs almost nothing per unit.
             use_qi = True
-        use_mi = plan_index >= 2
+        mi_leadership = (leader_mi_preference(company_id, ranked_rows, initial_cash, own_strategy_assets)
+                         if super_mode else 0.0)
+        use_mi = super_mode or plan_index >= 2
         if not super_mode:
             use_qi = normal_qi > 0
             use_mi = normal_mi > 0 and official_round >= normal_mi_start
@@ -3169,6 +3153,15 @@ def _submit_bots(
             marketing_targets = {index: 0.0 for index in marketing_targets}
 
         group = _balanced_production_group(worker_need, worker_hours, engineer_need, engineer_hours, component_need)
+        hr_reference = report.get("human_resources", {})
+        def own_ma_multiplier(workers=group["workers"], engineers=group["engineers"]):
+            return salary_ma_multiplier(
+                workers, engineers, worker_salary, engineer_salary,
+                float(hr_reference.get("average_worker_salary") or home_market["worker_initial_salary"]),
+                float(hr_reference.get("average_engineer_salary") or home_market["engineer_initial_salary"]),
+                exponent=float(setting("cpi_ma_salary_exponent", 1.0)),
+            )
+        ma_multiplier = own_ma_multiplier()
         group_cost = (
             group["workers"] * worker_salary * 3
             + group["engineers"] * engineer_salary * 3
@@ -3182,6 +3175,13 @@ def _submit_bots(
             + (qi_index_target * group["products"] if use_qi else 0.0)
         )
 
+        # Cohorts do not change during one Bot's candidate search. Reuse the
+        # same exact staffing calculation for repeated production quantities;
+        # keep MA's inventory-only employee exception outside this cache.
+        current_workers = employee_count(conn, company_id, "worker")
+        current_engineers = employee_count(conn, company_id, "engineer")
+        staffing_by_production: dict[int, tuple[int, int]] = {}
+
         def budget_for(production: int) -> dict[str, Any]:
             components_to_make = max(0, production * component_need - old_components)
             worker_effective = components_to_make * worker_need * worker_hours / 504.0
@@ -3192,10 +3192,12 @@ def _submit_bots(
             # not capacity the bot must rely upon to complete its plan.
             worker_planning_multiplier = min(1.0, worker_multiplier)
             engineer_planning_multiplier = min(1.0, engineer_multiplier)
-            current_workers = employee_count(conn, company_id, "worker")
-            current_engineers = employee_count(conn, company_id, "engineer")
-            worker_delta = _staff_delta(conn, company_id, "worker", round_no, worker_effective / worker_planning_multiplier)
-            engineer_delta = _staff_delta(conn, company_id, "engineer", round_no, engineer_effective / engineer_planning_multiplier)
+            if production not in staffing_by_production:
+                staffing_by_production[production] = (
+                    _staff_delta(conn, company_id, "worker", round_no, worker_effective / worker_planning_multiplier),
+                    _staff_delta(conn, company_id, "engineer", round_no, engineer_effective / engineer_planning_multiplier),
+                )
+            worker_delta, engineer_delta = staffing_by_production[production]
             if super_mode and production <= 0 and old_products > 0 and ma_index_target >= ma_threshold:
                 # Inventory-only MA play: retain exactly one employee so the
                 # whole MA investment becomes the MA index denominator.
@@ -3243,8 +3245,11 @@ def _submit_bots(
         # single product can be made. Postpone that line until the large
         # threshold and a minimal operating plan are both affordable.
         if use_mi and float(budget_for(0)["total"]) > cash_budget * 0.72:
-            use_mi = False
-            mi_selected = set()
+            # An unaffordable initial bundle must not disable the Super Bot's
+            # independent, affordable city-MI searches (including lean plans).
+            if not super_mode:
+                use_mi = False
+                mi_selected = set()
             marketing_targets = {index: 0.0 for index in marketing_targets}
         if not super_mode and not use_qi and not use_mi:
             # Keep an investment route if a discount play cannot go below
@@ -3495,6 +3500,7 @@ def _submit_bots(
                     entries.append({
                         "company_id": int(rival.get("company_id", -(rival_number + 1))),
                         "ma_index": rival["ma"],
+                        "ma_multiplier": float(rival.get("ma_multiplier", 1.0)),
                         "qi_index": rival["qi"],
                         "mi_investment": rival["mi_effective"] / (1.0 + rival_agents * 0.10),
                         "price": rival["price"], "agents": rival_agents,
@@ -3504,6 +3510,7 @@ def _submit_bots(
                     weighted_prices.append((rival["price"], max(1.0, rival.get("available", 1.0))))
                 entries.append({
                     "company_id": company_id, "ma_index": ma_index, "qi_index": qi_index,
+                    "ma_multiplier": own_ma_multiplier(budget["workers"], budget["engineers"]),
                     "mi_investment": float(row["marketing"]), "price": float(row["price"]),
                     "agents": int(row["agents_after"]),
                 })
@@ -3701,6 +3708,7 @@ def _submit_bots(
                     entries.append({
                         "company_id": int(rival.get("company_id", -(rival_number + 1))),
                         "ma_index": rival["ma"],
+                        "ma_multiplier": float(rival.get("ma_multiplier", 1.0)),
                         "qi_index": rival["qi"],
                         "mi_investment": rival["mi_effective"] / (1.0 + rival_agents * 0.10),
                         "price": rival["price"], "agents": rival_agents,
@@ -3715,6 +3723,7 @@ def _submit_bots(
                     )
                 own_entry = {
                     "company_id": company_id, "ma_index": 0.0, "qi_index": 0.0,
+                    "ma_multiplier": ma_multiplier,
                     "mi_investment": 0.0, "price": 0.0, "agents": agents_after,
                 }
                 entries.append(own_entry)
@@ -4058,68 +4067,97 @@ def _submit_bots(
                 * (1.0 + agent_plan[i][1] * 0.10),
                 reverse=True,
             )
-            for candidate_price_ratio in sorted(price_ratio_candidates, reverse=True):
-                # Pure-price path is always retained.
-                test_candidate(1.0, 1.0, 0.0, candidate_price_ratio)
-                # Learn the winning early-game route: a small investment seed
-                # keeps its investment secondary pool open while complete
-                # groups and near-ceiling prices compound sales cash. Exact
-                # settlement, not visible CPI alone, decides if this sells.
-                if candidate_price_ratio >= 0.75:
-                    for ma_fraction in (0.02, 0.05, 0.15):
-                        test_candidate(
-                            max(1.0, ma_threshold * ma_fraction), 0.0, 0.0,
-                            candidate_price_ratio, force_full_output=expansion_room,
-                        )
-                    if expansion_room:
-                        test_candidate(1.0, 0.0, 0.0, candidate_price_ratio, force_full_output=True)
-                if use_mi and mi_selected:
-                    # The old spending shape remains an option, not a floor.
-                    phase_bid = min(mi_ratio_ceiling, 1.02 + max(0, plan_index - 2) * .55
-                                    + (sequence_strength - 1.0) * 2.0)
-                    test_candidate(field_ma, field_qi, max(0., phase_bid), candidate_price_ratio)
-                    # Concentrated MI is compared with broad MI; it is never
-                    # forced to pay the large threshold in every open city.
-                    for focus_count in sorted({1, min(3, len(focus_order))}):
-                        test_candidate(
-                            max(1.0, ma_threshold * 0.05), 0.0,
-                            min(mi_ratio_ceiling, 1.10), candidate_price_ratio,
-                            mi_focus=tuple(sorted(focus_order[:focus_count])),
-                        )
-                first_full_low_price = bool(
-                    (floor_lock_disruptor or (all_super_field and bot_position == 0))
-                    and candidate_price_ratio < 0.75
-                )
-                if first_full_low_price:
-                    # The first sequential Bot has no real current-round Super
-                    # decisions to copy. Explicitly compare a cash-max output
-                    # low-price route against its controlled-output candidates.
-                    test_candidate(
-                        1.0, 1.0, 0.0, candidate_price_ratio,
-                        force_full_output=True,
+            # Search MI independently, including bids far beyond the legacy
+            # 6L grid. Cash and complete operating-group costs set the bound.
+            mi_rival_ratios = {
+                i: max((float(row.get('mi_effective', 0.0)) /
+                        max(1e-9, mi_thresholds[i] * (1.0 + agent_plan[i][1] * .10))
+                        for row in rival_metrics[i]), default=0.0)
+                for i in mi_selected if mi_thresholds.get(i, 0.0) > 0.0
+            }
+            if not late_disruptor:
+                # Seed only a few cheap plans; the explicit portfolio below
+                # always retains low+investment and three-investment middle.
+                for ratio in (1., .95):
+                    test_candidate(field_ma, field_qi, min(field_mi_ratio, 1.15), ratio)
+                    test_candidate(1., 1., 0., ratio)
+            else:
+                mi_operating_floor = (base_group_cost + ma_threshold * (group['workers'] + group['engineers'])
+                                      + qi_line * group['products'])
+                independent_mi = mi_expansion_bids(
+                    {i: mi_thresholds[i] for i in mi_selected}, mi_rival_ratios,
+                    max(0.0, cash_budget - agent_cost - mi_operating_floor), mi_leadership,
+                ) if use_mi else []
+                mi_price_anchors = {1.0, .95, min(price_ratio_candidates)}
+                for ratio in sorted(mi_price_anchors, reverse=True):
+                    for amount, focus in independent_mi:
+                        # The focused MI route and the existing balanced route
+                        # compete under the same group-cost and exact CPI model.
+                        for ma, qi in ((1.0, 1.0), (field_ma, field_qi)):
+                            row = test_candidate(ma, qi, amount, ratio, mi_focus=focus)
+                            row['mi_expansion_focus'] = focus
+                for candidate_price_ratio in sorted(price_ratio_candidates, reverse=True):
+                    # Pure-price path is always retained.
+                    test_candidate(1.0, 1.0, 0.0, candidate_price_ratio)
+                    # Learn the winning early-game route: a small investment seed
+                    # keeps its investment secondary pool open while complete
+                    # groups and near-ceiling prices compound sales cash. Exact
+                    # settlement, not visible CPI alone, decides if this sells.
+                    if candidate_price_ratio >= 0.75:
+                        for ma_fraction in (0.02, 0.05, 0.15):
+                            test_candidate(
+                                max(1.0, ma_threshold * ma_fraction), 0.0, 0.0,
+                                candidate_price_ratio, force_full_output=expansion_room,
+                            )
+                        if expansion_room:
+                            test_candidate(1.0, 0.0, 0.0, candidate_price_ratio, force_full_output=True)
+                    if use_mi and mi_selected:
+                        # The old spending shape remains an option, not a floor.
+                        phase_bid = min(mi_ratio_ceiling, 1.02 + max(0, plan_index - 2) * .55
+                                        + (sequence_strength - 1.0) * 2.0)
+                        test_candidate(field_ma, field_qi, max(0., phase_bid), candidate_price_ratio)
+                        # Concentrated MI is compared with broad MI; it is never
+                        # forced to pay the large threshold in every open city.
+                        for focus_count in sorted({1, min(3, len(focus_order))}):
+                            test_candidate(
+                                max(1.0, ma_threshold * 0.05), 0.0,
+                                min(mi_ratio_ceiling, 1.10), candidate_price_ratio,
+                                mi_focus=tuple(sorted(focus_order[:focus_count])),
+                            )
+                    first_full_low_price = bool(
+                        (floor_lock_disruptor or (all_super_field and bot_position == 0))
+                        and candidate_price_ratio < 0.75
                     )
-                for upper_ma, upper_qi, upper_mi_ratio in strategy_upper_bounds:
-                    low_scale = 0.0
-                    high_scale = 1.0
-                    test_candidate(upper_ma, upper_qi, upper_mi_ratio, candidate_price_ratio)
                     if first_full_low_price:
+                        # The first sequential Bot has no real current-round Super
+                        # decisions to copy. Explicitly compare a cash-max output
+                        # low-price route against its controlled-output candidates.
                         test_candidate(
-                            upper_ma, upper_qi, upper_mi_ratio,
-                            candidate_price_ratio,
+                            1.0, 1.0, 0.0, candidate_price_ratio,
                             force_full_output=True,
                         )
-                    for _ in range(7):
-                        scale = (low_scale + high_scale) / 2.0
-                        candidate = test_candidate(
-                            1.0 + (upper_ma - 1.0) * scale,
-                            1.0 + (upper_qi - 1.0) * scale,
-                            upper_mi_ratio * scale,
-                            candidate_price_ratio,
-                        )
-                        if float(candidate["coverage"]) >= 1.0:
-                            high_scale = scale
-                        else:
-                            low_scale = scale
+                    for upper_ma, upper_qi, upper_mi_ratio in strategy_upper_bounds:
+                        low_scale = 0.0
+                        high_scale = 1.0
+                        test_candidate(upper_ma, upper_qi, upper_mi_ratio, candidate_price_ratio)
+                        if first_full_low_price:
+                            test_candidate(
+                                upper_ma, upper_qi, upper_mi_ratio,
+                                candidate_price_ratio,
+                                force_full_output=True,
+                            )
+                        for _ in range(7):
+                            scale = (low_scale + high_scale) / 2.0
+                            candidate = test_candidate(
+                                1.0 + (upper_ma - 1.0) * scale,
+                                1.0 + (upper_qi - 1.0) * scale,
+                                upper_mi_ratio * scale,
+                                candidate_price_ratio,
+                            )
+                            if float(candidate["coverage"]) >= 1.0:
+                                high_scale = scale
+                            else:
+                                low_scale = scale
 
             if candidate_cache:
                 # Preserve the full cheap search; verify bounded diverse finalists
@@ -4132,92 +4170,103 @@ def _submit_bots(
                     for row in rows[:limit]:
                         shortlisted[id(row)] = row
 
-                include_shortlist(sorted(candidate_values,
-                    key=lambda row: float(row["predicted_profit"]), reverse=True), 16)
-                if competitive_mode:
+                if late_disruptor:
                     include_shortlist(sorted(candidate_values,
-                        key=lambda row: float(row["predicted_profit"]) + float(row["rival_damage"]),
-                        reverse=True), 8)
-                if late_disruptor:
-                    # Keep strong attack routes in the exact shortlist. They
-                    # can win only if low-priced sales cover their costs.
+                        key=lambda row: float(row["predicted_profit"]), reverse=True), 16)
+                    if competitive_mode:
+                        include_shortlist(sorted(candidate_values,
+                            key=lambda row: float(row["predicted_profit"]) + float(row["rival_damage"]),
+                            reverse=True), 8)
+                    if late_disruptor:
+                        # Keep strong attack routes in the exact shortlist. They
+                        # can win only if low-priced sales cover their costs.
+                        include_shortlist(sorted(
+                            candidate_values,
+                            key=lambda row: float(row.get("rival_damage", 0.0)),
+                            reverse=True,
+                        ), 20)
+                    include_shortlist(sorted(candidate_values,
+                        key=lambda row: float(row["marketing_total"]), reverse=True))
+                    # Do not let an inaccurate primary-only estimate discard all
+                    # high-MI plans before shared inventory and secondary sales.
+                    for focus in dict.fromkeys(row.get('mi_expansion_focus') for row in candidate_values
+                                               if 'mi_expansion_focus' in row):
+                        focus_rows = [row for row in candidate_values if row.get('mi_expansion_focus') == focus]
+                        include_shortlist(sorted(focus_rows, key=lambda row: float(row['predicted_profit']), reverse=True), 2)
+                        include_shortlist(sorted(
+                            (row for row in focus_rows if float(row['marketing_total']) >
+                             6.0 * sum(mi_thresholds[i] for i in focus)),
+                            key=lambda row: float(row['predicted_profit']), reverse=True), 1)
+                    include_shortlist(sorted(candidate_values,
+                        key=lambda row: float(row["price_ratio"])))
+                    include_shortlist(sorted(candidate_values,
+                        key=lambda row: float(row["ma"]) + float(row["qi"]), reverse=True))
                     include_shortlist(sorted(
-                        candidate_values,
-                        key=lambda row: float(row.get("rival_damage", 0.0)),
+                        (row for row in candidate_values if row.get("full_output") and float(row["price_ratio"]) >= 0.75),
+                        key=lambda row: (float(row["price_ratio"]), int(row["groups"])),
                         reverse=True,
-                    ), 20)
-                include_shortlist(sorted(candidate_values,
-                    key=lambda row: float(row["marketing_total"]), reverse=True))
-                include_shortlist(sorted(candidate_values,
-                    key=lambda row: float(row["price_ratio"])))
-                include_shortlist(sorted(candidate_values,
-                    key=lambda row: float(row["ma"]) + float(row["qi"]), reverse=True))
-                include_shortlist(sorted(
-                    (row for row in candidate_values if row.get("full_output") and float(row["price_ratio"]) >= 0.75),
-                    key=lambda row: (float(row["price_ratio"]), int(row["groups"])),
-                    reverse=True,
-                ), 12)
+                    ), 12)
 
-                # Reserve exact forecasts for low-spend high-price plans at
-                # several affordable volumes. A tiny primary CPI must not
-                # eliminate them before shared secondary stock is allocated.
-                if not late_disruptor and not expansion_room:
-                    for ratio in (1.0, 0.996, 0.95, 0.88):
-                        for ma, qi in ((1.0, 1.0), (1.0, 0.0)):
-                            seed = evaluate_candidate(ma, qi, 0.0, ratio, True, ())
-                            groups = int(seed["groups"])
-                            if groups <= 0 and old_products <= 0:
-                                continue
-                            for amount in sorted({max(1, round(groups * part)) for part in (.22, .40, .65, 1.0)} if groups else {0}):
-                                row = {**seed, "groups": amount, "lean_secondary_route": True}
-                                shortlisted[id(row)] = row
-                if late_disruptor:
-                    # Use full affordable output; vary price around the
-                    # production cost, not volume around visible CPI.
-                    unit_cost = (
-                        base_group_cost + group["workers"] + group["engineers"]
-                    ) / max(1.0, group["products"]) + 1.0
-                    city_caps_by_name = {
-                        str(markets[index]["city"]): min(price_max, float(markets[index]["max_price"]))
-                        for index in selected
-                    }
-                    reference_cap = sum(city_caps_by_name.values()) / max(1, len(city_caps_by_name))
-                    for markup in (.92, .97, 1.0, 1.015, 1.03, 1.06, 1.10, 1.16, 1.25, 1.40, 1.6, 2.0):
-                        ratio = min(1.0, max(price_min, unit_cost * markup) / max(1.0, reference_cap))
-                        row = evaluate_candidate(1.0, 1.0, 0.0, ratio, True, ())
-                        row["uniform_late_price"] = True
-                        shortlisted[id(row)] = row
-
-                # A first-pass CPI estimate can underrate a route that is
-                # eligible for a large price-to-price or investment-to-
-                # investment second pass. Keep a bounded spread of
-                # under-covered candidates from every CPI family so the exact
-                # settlement forecast decides whether they survive.
-                def secondary_family(row: dict[str, Any]) -> str:
-                    active = []
-                    if float(row.get("ma", 0.0)) > 1.00000001:
-                        active.append("ma")
-                    if float(row.get("qi", 0.0)) > 1.00000001:
-                        active.append("qi")
-                    if float(row.get("marketing_total", 0.0)) > 1e-9:
-                        active.append("mi")
-                    if not active:
-                        return "price"
-                    return active[0] if len(active) == 1 else "mixed"
-
-                for family in ("price", "ma", "qi", "mi", "mixed"):
-                    family_rows = [row for row in candidate_values
-                                   if secondary_family(row) == family]
-                    for target_coverage in (0.20, 0.45, 0.70, 0.95):
-                        if family_rows:
-                            row = min(
-                                family_rows,
-                                key=lambda item: (
-                                    abs(float(item.get("coverage", 0.0)) - target_coverage),
-                                    -float(item.get("predicted_profit", -math.inf)),
-                                ),
-                            )
+                    # Reserve exact forecasts for low-spend high-price plans at
+                    # several affordable volumes. A tiny primary CPI must not
+                    # eliminate them before shared secondary stock is allocated.
+                    if not late_disruptor and not expansion_room:
+                        for ratio in (1.0, 0.996, 0.95, 0.88):
+                            for ma, qi in ((1.0, 1.0), (1.0, 0.0)):
+                                seed = evaluate_candidate(ma, qi, 0.0, ratio, True, ())
+                                groups = int(seed["groups"])
+                                if groups <= 0 and old_products <= 0:
+                                    continue
+                                for amount in sorted({max(1, round(groups * part)) for part in (.22, .40, .65, 1.0)} if groups else {0}):
+                                    row = {**seed, "groups": amount, "lean_secondary_route": True}
+                                    shortlisted[id(row)] = row
+                    if late_disruptor:
+                        # Use full affordable output; vary price around the
+                        # production cost, not volume around visible CPI.
+                        unit_cost = (
+                            base_group_cost + group["workers"] + group["engineers"]
+                        ) / max(1.0, group["products"]) + 1.0
+                        city_caps_by_name = {
+                            str(markets[index]["city"]): min(price_max, float(markets[index]["max_price"]))
+                            for index in selected
+                        }
+                        reference_cap = sum(city_caps_by_name.values()) / max(1, len(city_caps_by_name))
+                        for markup in (.92, .97, 1.0, 1.015, 1.03, 1.06, 1.10, 1.16, 1.25, 1.40, 1.6, 2.0):
+                            ratio = min(1.0, max(price_min, unit_cost * markup) / max(1.0, reference_cap))
+                            row = evaluate_candidate(1.0, 1.0, 0.0, ratio, True, ())
+                            row["uniform_late_price"] = True
                             shortlisted[id(row)] = row
+
+                    # A first-pass CPI estimate can underrate a route that is
+                    # eligible for a large price-to-price or investment-to-
+                    # investment second pass. Keep a bounded spread of
+                    # under-covered candidates from every CPI family so the exact
+                    # settlement forecast decides whether they survive.
+                    def secondary_family(row: dict[str, Any]) -> str:
+                        active = []
+                        if float(row.get("ma", 0.0)) > 1.00000001:
+                            active.append("ma")
+                        if float(row.get("qi", 0.0)) > 1.00000001:
+                            active.append("qi")
+                        if float(row.get("marketing_total", 0.0)) > 1e-9:
+                            active.append("mi")
+                        if not active:
+                            return "price"
+                        return active[0] if len(active) == 1 else "mixed"
+
+                    for family in ("price", "ma", "qi", "mi", "mixed"):
+                        family_rows = [row for row in candidate_values
+                                       if secondary_family(row) == family]
+                        for target_coverage in (0.20, 0.45, 0.70, 0.95):
+                            if family_rows:
+                                row = min(
+                                    family_rows,
+                                    key=lambda item: (
+                                        abs(float(item.get("coverage", 0.0)) - target_coverage),
+                                        -float(item.get("predicted_profit", -math.inf)),
+                                    ),
+                                )
+                                shortlisted[id(row)] = row
 
                 forecast_markets = [
                     {"city": str(market["city"]),
@@ -4234,6 +4283,7 @@ def _submit_bots(
                         state = rival_players.setdefault(rival_id, {
                             "company_id": rival_id, "available": 0.0,
                             "ma_index": float(rival["ma"]), "qi_index": float(rival["qi"]),
+                            "ma_multiplier": float(rival.get("ma_multiplier", 1.0)),
                             "attack_weight": float(rival.get("attack_weight", 0)),
                             "is_human": bool(rival.get("is_human", False)),
                             "is_super": bool(rival.get("is_super", False)),
@@ -4246,6 +4296,14 @@ def _submit_bots(
                             "marketing": float(rival["mi_effective"]) / (1 + float(rival["agents"]) * .1),
                             "price": float(rival["price"]),
                         }
+                # A funded but inactive company can still be the strongest
+                # rival when active bidders are losing money. Include its
+                # costs and zero sales rather than dropping it from the gap.
+                for rival_id in sorted(submitted_rival_ids - rival_players.keys()):
+                    rival_players[rival_id] = {
+                        "company_id": rival_id, "available": 0.,
+                        "ma_index": 0., "qi_index": 0., "cities": {},
+                    }
                 forecast_args = dict(markets=forecast_markets,
                                      ma_large_threshold=ma_threshold, price_power=price_power)
                 baseline_forecast = (
@@ -4255,10 +4313,9 @@ def _submit_bots(
                 rival_baseline = {}
                 active_benchmarks = (benchmark_rival_ids & rival_players.keys()
                                      if company_id in benchmark_bot_ids else set())
-                real_rivals = (
-                    (submitted_rival_ids & rival_players.keys()) if race_for_first and use_complete_field
-                    else active_benchmarks
-                )
+                # Every funded rival matters: suppressing one bidder is no
+                # advantage if a different company takes the released demand.
+                real_rivals = submitted_rival_ids & rival_players.keys()
                 for rival_id in sorted(real_rivals):
                     actual = funded_rivals[rival_id]
                     company = one(conn, "SELECT cash,debt,home_city FROM companies WHERE id=?", (rival_id,))
@@ -4283,7 +4340,7 @@ def _submit_bots(
 
                 projected_rival = None
                 eligible_benchmarks = active_benchmarks & rival_baseline.keys()
-                if eligible_benchmarks:
+                if eligible_benchmarks and late_disruptor:
                     projected_rival = max(eligible_benchmarks, key=lambda i: (
                         rival_baseline[i][2] + rival_profit(i, baseline_forecast), -i))
                     # Copy funded current decisions, plus a previous champion
@@ -4425,7 +4482,7 @@ def _submit_bots(
                     and (not all_super_field or late_disruptor)
                     and open_units >= field_size * 0.08
                 )
-                if growth_search or late_disruptor:
+                if late_disruptor:
                     # MA/QI-heavy plans are expensive to scale. Also try
                     # sensible single-pool routes, including a small MA
                     # entry to access investment secondary sales, and
@@ -4478,46 +4535,55 @@ def _submit_bots(
                                 shortlisted[id(probe)] = probe
                 saved_targets = ma_index_target, qi_index_target, marketing_targets
                 if not late_disruptor:
-                    # Give every Super Bot (including the first in the queue)
-                    # untrimmed, genuinely price-only candidates. The coarse
-                    # primary-CPI estimate cannot size a secondary-sale play.
-                    floors = {
-                        i: max(price_min, direct_cost * 1.03)
-                        for i, _, _, direct_cost, *_ in candidate_city_data
+                    city_specs = {
+                        i: dict(cap=cap, minimum=price_min, average=previous_prices[i],
+                                unit_cost=unit_cost, size=size, mi_line=mi_thresholds.get(i, 0.),city=str(markets[i]['city']))
+                        for i, cap, _, unit_cost, _, _, _, size, *_ in candidate_city_data
                     }
-                    pure = None
-                    seen_quotes = set()
-                    for depth, strength in ((.34, .55), (.63, .80), (1., 1.45)):
-                        quotes = {}
-                        for i, cap, unlocked, *_ in candidate_city_data:
-                            if not unlocked:
-                                continue
-                            seed = company_id * 137 + i * 41 + official_round * 59
-                            quote = _super_low_pool_quote(
-                                average=previous_prices[i], cap=cap, minimum=floors[i],
-                                rivals=rival_metrics[i], price_power=price_power,
-                                weight_share=strength * (.85 + (seed % 37) / 100),
-                                seed=seed, rival_depth=depth,
-                            )
-                            if quote is not None:
-                                quotes[str(markets[i]["city"])] = quote
-                        quote_key = tuple(quotes.items())
-                        if not quote_key or quote_key in seen_quotes:
-                            continue
-                        seen_quotes.add(quote_key)
-                        if pure is None:
-                            pure = evaluate_candidate(0., 0., 0., .90, True, ())
-                            ma_index_target, qi_index_target, marketing_targets = 0., 0., pure["marketing"]
-                            pure_limit, _ = _max_budgeted_groups(
-                                cash_budget, group["products"], pure["groups"], budget_for,
-                            )
-                            ma_index_target, qi_index_target, marketing_targets = saved_targets
-                        if pure_limit < 0 or (not pure_limit and not old_products):
-                            break
-                        for count in sorted({pure_limit, round(pure_limit * .65)}):
-                            row = {**pure, "groups": count, "forecast_prices": quotes,
-                                   "low_pool_probe": True, "lean_secondary_route": True}
+                    rival_marketing = {
+                        i: max((float(r['mi_effective'])/(1.+agent_plan[i][1]*.1)
+                                for r in rival_metrics[i]), default=0.) for i in city_specs
+                    }
+                    shortlisted = {}
+                    for proposal in price_investment_profiles(
+                        city_specs, ma_line=ma_threshold, qi_line=qi_line,
+                        rival_marketing=rival_marketing,
+                        rival_ma=max((r['ma_index'] for r in rival_players.values()),default=0.),
+                        rival_qi=max((r['qi_index'] for r in rival_players.values()),default=0.),
+                        rival_prices={i:[r['price'] for r in rival_metrics[i]] for i in city_specs},
+                    ):
+                        ma_index_target, qi_index_target = proposal['ma'], proposal['qi']
+                        marketing_targets = dict(proposal['marketing'])
+                        units = 0.
+                        for (i, cap, unlocked, unit_cost, weights, prices, entries,
+                             size, evaluator, average_evaluator, shadow, aggregate) in candidate_city_data:
+                            quote = proposal['forecast_prices'][i]
+                            price_share = price_pool_share(previous_prices[i], quote,
+                                [r['price'] for r in rival_metrics[i]], price_power)
+                            total_cpi = evaluator.evaluate(
+                                ma_index=proposal['ma'], qi_index=proposal['qi'],
+                                mi_investment=proposal['marketing'].get(i, 0.),
+                                price=quote, average_price=previous_prices[i])
+                            # Three equal low-price bidders get 1/3 of the
+                            # price pool, plus their own investment allocation.
+                            # No cash-max stock or guaranteed monopoly sales.
+                            investment_cpi = max(0., total_cpi-PRICE_CPI_TOTAL*price_share)
+                            pool_units = size*PRICE_CPI_TOTAL/100.*price_share
+                            units += pool_units + size*investment_cpi/100.
+                        needed = max(0, math.ceil((units-old_products)/max(1., group['products'])))
+                        quotes = {str(markets[i]['city']): q for i,q in proposal['forecast_prices'].items()}
+                        for fraction in (.85, 1.05):
+                            count = max(0, round(needed*fraction))
+                            row = {**proposal, 'forecast_prices': quotes, 'groups': count,
+                                   'price_ratio': .95, 'marketing_total': sum(marketing_targets.values()),
+                                   'planned_competitive_units': units}
                             shortlisted[id(row)] = row
+                        if old_products:
+                            row = {**proposal, 'forecast_prices': quotes, 'groups': 0,
+                                   'price_ratio': .95, 'marketing_total': sum(marketing_targets.values())}
+                            shortlisted[id(row)] = row
+                    ma_index_target, qi_index_target, marketing_targets = saved_targets
+
                 rival_player_list = list(rival_players.values())
                 prepared_finalists: list[tuple[
                     dict[str, Any], dict[str, Any], int, dict[str, Any]
@@ -4618,6 +4684,7 @@ def _submit_bots(
                         *rival_player_list,
                         {"company_id": company_id, "available": candidate_available,
                          "ma_index": float(candidate["ma"]), "qi_index": float(candidate["qi"]),
+                         "ma_multiplier": ma_multiplier,
                          "cities": own_cities},
                     ]
                     prepared_finalists.append((
@@ -4641,21 +4708,28 @@ def _submit_bots(
                 base_prices = {
                     market["city"]: market["base_average_price"] for market in forecast_markets
                 }
+                saturated_secondary_cities = {
+                    str(markets[index]['city']) for index in selected
+                    if all_markets_full or utilization.get(index, 0.0) >= .90
+                }
 
                 def score_exact(prepared, after_forecast):
                     candidate, own_cities, candidate_available, actual_budget = prepared
                     own_forecast = after_forecast["companies"][company_id]
                     candidate["forecast_city_sold"] = own_forecast["sold_units"]
+                    candidate['mi_capture'] = realized_mi_capture(own_forecast)
                     if candidate.get("low_pool_probe"):
                         candidate["low_pool_capacity"] = {
                             city: max(float(own_forecast["price"][city]), float(own_forecast["sold_units"][city]))
                             for city in candidate["forecast_prices"]
                         }
-                    # Secondary allocation is part of the plan, but an early
-                    # sequential Super Bot cannot assume every synthetic peer
-                    # will leave that pool untouched. Confidence rises to 100%
-                    # as later real decisions replace those presets. The final
-                    # joint pass then uses the exact complete field.
+                    # Saturated premium-price free-riding is not guaranteed
+                    # merely because this Bot happens to move last. Ordinary
+                    # qualified secondary sales and expansion are unchanged.
+                    secondary_policy = _saturated_secondary_confidences(
+                        candidate, own_forecast, own_cities, forecast_markets,
+                        saturated_secondary_cities, ma_threshold,
+                    )
                     _apply_super_settlement_forecast(
                         candidate,
                         own_forecast,
@@ -4667,7 +4741,11 @@ def _submit_bots(
                         interest_cost=forecast_interest,
                         tax_rate=tax_rate,
                         starting_assets=own_strategy_assets,
-                        secondary_confidence=secondary_confidence,
+                        # A completed field has funded, visible rival drafts.
+                        # Score both sides with the same actual allocation;
+                        # keep uncertainty discounts for incomplete fields.
+                        secondary_confidence=(1.0 if use_complete_field else secondary_confidence),
+                        secondary_confidence_by_city=({} if use_complete_field else secondary_policy),
                     )
                     if late_disruptor:
                         candidate["low_price_sold"] = sum(
@@ -4678,6 +4756,11 @@ def _submit_bots(
                     if baseline_forecast is not None:
                         candidate.update(_super_target_pressure(
                             baseline_forecast, after_forecast, rival_player_list))
+                    if rival_baseline and not late_disruptor:
+                        candidate["strongest_rival_profit"] = max(
+                            rival_profit(i, after_forecast) for i in rival_baseline)
+                        candidate["relative_profit"] = (candidate["predicted_profit"]
+                                                        - candidate["strongest_rival_profit"])
                     if projected_rival is not None:
                         candidate["projected_rival_profit"] = rival_profit(projected_rival, after_forecast)
                     if race_for_first and rival_baseline:
@@ -4691,347 +4774,695 @@ def _submit_bots(
                 ):
                     score_exact(prepared, after_forecast)
 
-                # Refine a few plans using settled sales, not visible CPI.
-                # Different output can change the weighted price and the
-                # second pass, so every refinement gets a fresh full forecast.
-                refinements = []
-                refinement_keys = set()
-                full_group_budgets = {}
-                if prepared_finalists and candidate_city_data and not late_disruptor:
-                    # Compare city-specific prices and bids using the same
-                    # exact settlement as the existing uniform grid.
-                    bid_cities = candidate_city_data
-                    field = {entry["company_id"]: entry for row in bid_cities for entry in row[6][:-1]}
-                    stretch = 1.22 + (company_id % 11) * .025
-                    over_ma = _super_index_overbid(ma_threshold, 0., [r["ma_index"] for r in field.values()], stretch)
-                    over_qi = _super_index_overbid(qi_line, 0., [r["qi_index"] for r in field.values()], stretch)
-                    priority = sorted(bid_cities, key=lambda row: (
-                        baseline_city_sales.get(str(markets[row[0]]["city"]), 0.) - row[7] * 1.12,
-                        (row[0] - company_id) % len(markets),
-                    ))
-                    focus_count = 3 if len(priority) > 4 else 2
-                    focus = {row[0] for row in priority[:focus_count]}
-                    ranked = sorted(prepared_finalists, key=lambda p: (p[0]["predicted_profit"], p[0]["risk_profit"]), reverse=True)
-                    seeds = [ranked[0]]
-                    premium_seed = next((p for p in ranked if any(
-                        p[1][str(markets[i]["city"])]["price"] >= cap * .80 for i, cap, *_ in bid_cities)), None)
-                    growth_seed = max(ranked, key=lambda p: (
-                        p[0]["predicted_profit"] + .10 * p[0]["predicted_revenue"]
-                        if p[0]["sell_ratio"] >= .78 else float("-inf"), p[2],
-                    ))
-                    for seed in (premium_seed, growth_seed):
-                        if seed is not None and all(seed[0] is not item[0] for item in seeds):
-                            seeds.append(seed)
-
-                    low_seed = next((p for p in ranked if p[0].get("low_pool_probe")), None)
-                    if low_seed is not None and len(bid_cities) > 1:
-                        low, low_routes, available, _ = low_seed
-                        # Use actual price-pool/secondary capacity to concentrate
-                        # discounts. Empty headroom in another city earns no
-                        # money; let that city bid higher and use local MI.
-                        high, high_routes, _, _ = premium_seed or ranked[0]
-                        by_city = {str(markets[i]["city"]): (i, cap, cost)
-                                   for i, cap, _, cost, *_ in bid_cities}
-                        price_options = [
-                            (city, units, units * max(0., low_routes[city]["price"] - by_city[city][2]))
-                            for city, units in low["low_pool_capacity"].items() if units > 0
-                        ]
-                        for cheap in _super_low_pool_subsets(price_options, available):
-                            premium = sorted(set(by_city) - cheap, key=lambda city: (
-                                -high["forecast_city_sold"].get(city, 0.) * high_routes[city]["price"],
-                                -float(markets[by_city[city][0]]["population"])
-                                * float(markets[by_city[city][0]]["penetration"]), city,
-                            ))
-                            if not premium:
+                if not late_disruptor:
+                    # Fit a small diverse set to actual allocated sales. Exact
+                    # re-pricing and shared-stock allocation are repeated after
+                    # resizing, since their averages depend on available stock.
+                    fitted = []
+                    seen = set()
+                    families = {}
+                    for prepared in prepared_finalists:
+                        families.setdefault(prepared[0].get('strategy_family','premium'), []).append(prepared)
+                    seeds = []
+                    for family in families.values():
+                        seeds.extend(sorted(family, key=lambda p: p[0]['predicted_profit'], reverse=True)[:2])
+                    for source, routes, available, cost in seeds:
+                        count = max(0, math.ceil((source['predicted_sold']*.99-old_products)/group['products']))
+                        if available>0 and source['predicted_sold']>=available*.98 and source['predicted_profit']>0:
+                            # Primary CPI shares miss profitable secondary
+                            # redistribution. Test expansion on a sell-out,
+                            # without reserving anyone else's market share.
+                            count = min(math.ceil(sum(m['market_size'] for m in forecast_markets)/group['products']),
+                                        max(int(source['groups'])+1,math.ceil(int(source['groups'])*1.6)))
+                        if count == int(source['groups']):
+                            continue
+                        key = (count, source['ma'], source['qi'], tuple(source['marketing'].items()),
+                               tuple((city, r['price']) for city,r in routes.items()))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        ma_index_target, qi_index_target, marketing_targets = source['ma'],source['qi'],source['marketing']
+                        cost = budget_for(math.floor(count*group['products']))
+                        if float(cost['total']) <= cash_budget+1e-9:
+                            fitted.append(({**source,'groups':count},routes,
+                                           old_products+math.floor(count*group['products']),cost))
+                    def normal_payload(prepared, rivals=None):
+                        row,routes,available,_ = prepared
+                        return dict(forecast_args,players=[*(rival_player_list if rivals is None else rivals),{
+                            'company_id':company_id,'available':available,'ma_index':row['ma'],
+                            'qi_index':row['qi'],'ma_multiplier':ma_multiplier,'cities':routes}])
+                    for prepared,outcome in zip(fitted,_forecast_candidates([normal_payload(p) for p in fitted])):
+                        score_exact(prepared,outcome)
+                    pool = [*prepared_finalists,*fitted]
+                    # Test every route family, not only four plans within 2%
+                    # of a premium-price winner. Following prices can be funded
+                    # by the rival's genuinely idle operating cash only.
+                    families = {}
+                    for prepared in pool:
+                        families.setdefault(prepared[0].get('strategy_family','premium'),[]).append(prepared)
+                    stress_seeds = []
+                    for family in families.values():
+                        stress_seeds.extend(sorted(family,key=lambda p:p[0]['predicted_profit'],reverse=True)[:1])
+                    spare_capacity = {}
+                    for rival_id in submitted_rival_ids:
+                        operation = funded_rivals[rival_id]
+                        expansion = _counter_production_offer(conn, round_no, rival_id, operation,
+                            sum(m['market_size'] for m in forecast_markets))
+                        spare_capacity[rival_id] = max(0.,float(expansion[0])-operation['produced']) if expansion else 0.
+                    def stress(plans):
+                        jobs,payloads=[],[]
+                        for prepared in plans:
+                            row,routes,available,cost=prepared
+                            row['response_tested']=True
+                            row['response_profit']=float(row['predicted_profit'])
+                            row['response_sold']=float(row['predicted_sold'])
+                            for label,field in response_fields(rival_player_list,routes,row['forecast_city_sold'],
+                                    price_min,spare_capacity=spare_capacity,operating=funded_rivals,
+                                    own_ma=row['ma'],own_qi=row['qi'],averages=base_prices):
+                                jobs.append((prepared,label));payloads.append(normal_payload(prepared,field))
+                        for (prepared,label),outcome in zip(jobs,_forecast_candidates(payloads)):
+                            row,routes,available,cost=prepared
+                            forecast = _apply_super_settlement_forecast({},outcome['companies'][company_id],routes,
+                                candidate_available=available,home_city=home,transportation_cost=transport_cost,
+                                committed_cost=float(cost['total']),interest_cost=forecast_interest,
+                                tax_rate=tax_rate,starting_assets=own_strategy_assets)
+                            row['response_profit']=min(row['response_profit'],forecast['predicted_profit'])
+                            row['response_sold']=min(row['response_sold'],forecast['predicted_sold'])
+                            row.setdefault('response_profits',{})[label]=forecast['predicted_profit']
+                    stress(stress_seeds)
+                    defensive=[]
+                    for source,routes,available,cost in stress_seeds:
+                        count=max(0,math.floor((source['response_sold']*.98-old_products)/group['products']))
+                        if count >= int(source['groups']):
+                            continue
+                        ma_index_target,qi_index_target,marketing_targets=source['ma'],source['qi'],source['marketing']
+                        cost=budget_for(math.floor(count*group['products']))
+                        if float(cost['total']) <= cash_budget+1e-9:
+                            defensive.append(({**source,'groups':count,'response_profits':{}},routes,
+                                              old_products+math.floor(count*group['products']),cost))
+                    for prepared,outcome in zip(defensive,_forecast_candidates([normal_payload(p) for p in defensive])):
+                        score_exact(prepared,outcome)
+                    stress(defensive)
+                    # An untested, optimistic plan may not bypass response
+                    # checks merely because its base forecast looks larger.
+                    verified_plans = [*stress_seeds,*defensive]
+                    competition_active = any(utilization.get(i,0.)>=1.-1e-9
+                        or baseline_city_sales.get(str(markets[i]['city']),0.)>=max(1,math.floor(city_specs[i]['size']))
+                        for i in selected if i in city_specs)
+                    # Refine economic decisions rather than assigning a style
+                    # by bot ID. Each city's price/MI and MA/QI can move alone.
+                    tactical_rivals={i:[dict(price=r['price'],mi=r['mi_effective']/(1.+r['agents']*.1))
+                                        for r in rival_metrics[i]] for i in city_specs}
+                    for refinement in range(2):
+                        champion=select_balanced_candidate([p[0] for p in verified_plans],competition=competition_active)
+                        if champion is None:
+                            break
+                        proposals=tactical_neighbors(champion,city_specs,tactical_rivals,price_power=price_power,
+                            ma_bids=[r['ma_index'] for r in rival_players.values()],
+                            qi_bids=[r['qi_index'] for r in rival_players.values()])
+                        champion_routes=next(p[1] for p in verified_plans if p[0] is champion)
+                        probes=[]
+                        for row in proposals:
+                            ma_index_target,qi_index_target,marketing_targets=row['ma'],row['qi'],row['marketing']
+                            count=int(row['groups'])
+                            if row['tactical_action']=='price-city':
+                                capacity=sum(data[7]*data[8].evaluate(ma_index=row['ma'],qi_index=row['qi'],
+                                    mi_investment=row['marketing'].get(data[0],0.),
+                                    price=row['forecast_prices'][str(markets[data[0]]['city'])],
+                                    average_price=previous_prices[data[0]])/100. for data in candidate_city_data)
+                                count=max(0,math.ceil((capacity-old_products)/group['products']))
+                            cost=budget_for(math.floor(count*group['products']))
+                            if float(cost['total'])>cash_budget+1e-9:
+                                low,high=0,count;affordable=-1
+                                while low<=high:
+                                    middle=(low+high)//2
+                                    trial=budget_for(math.floor(middle*group['products']))
+                                    if float(trial['total'])<=cash_budget+1e-9:
+                                        affordable=middle;cost=trial;low=middle+1
+                                    else:
+                                        high=middle-1
+                                if affordable<0:
+                                    continue
+                                count=affordable
+                            row['groups']=count
+                            routes={city:{**champion_routes[city],'marketing':row['marketing'].get(i,0.),
+                                          'price':row['forecast_prices'][city]}
+                                    for i in city_specs for city in [city_specs[i]['city']]}
+                            row['resolved_city_prices']={city:route['price'] for city,route in routes.items()}
+                            probes.append((row,routes,old_products+math.floor(count*group['products']),cost))
+                        for prepared,outcome in zip(probes,_forecast_candidates([normal_payload(p) for p in probes])):
+                            score_exact(prepared,outcome)
+                        tested=sorted(probes,key=lambda p:p[0]['predicted_profit'],reverse=True)[:3]
+                        stress(tested)
+                        resized=[]
+                        for row,routes,available,cost in tested:
+                            sold=row['response_sold'] if competition_active else row['predicted_sold']
+                            count=max(0,math.ceil((sold*.99-old_products)/group['products']))
+                            if count>=row['groups']:
                                 continue
-                            for targeted_mi in (False, True) if use_mi else (False,):
-                                ma, qi = (0., 0.) if targeted_mi else (float(high["ma"]), float(high["qi"]))
-                                routes = {city: dict(route) for city, route in high_routes.items()}
-                                for city in cheap:
-                                    routes[city].update(price=low_routes[city]["price"], marketing=0.)
-                                for city in premium:
-                                    i, cap, cost = by_city[city]
-                                    route = routes[city]
-                                    route["price"] = round(min(cap, max(
-                                        price_min, cost * 1.03, route["price"],
-                                        previous_prices[i] + 80 + (company_id * 137 + i * 41) % 133,
-                                    )), 2)
-                                    if targeted_mi:
-                                        route["marketing"] = 0.
-                                        if city in premium[:focus_count]:
-                                            *_, small, strong = _super_city_bid_options(
-                                                quote=route["price"], cap=cap, minimum=floors[i],
-                                                average=previous_prices[i], price_power=price_power,
-                                                allow_low=False, rivals=rival_metrics[i],
-                                                threshold=mi_thresholds[i], agents=route["agents"],
-                                                seed=company_id * 137 + i * 41 + official_round * 59,
-                                            )
-                                            allowance = cash_budget * .24 / min(focus_count, len(premium))
-                                            route["marketing"] = strong if strong <= allowance else min(small, allowance)
-                                marketing = {i: routes[city]["marketing"] for city, (i, _, _) in by_city.items()}
+                            ma_index_target,qi_index_target,marketing_targets=row['ma'],row['qi'],row['marketing']
+                            cost=budget_for(math.floor(count*group['products']))
+                            if float(cost['total'])<=cash_budget+1e-9:
+                                resized.append(({**row,'groups':count,'response_profits':{}},routes,
+                                                old_products+math.floor(count*group['products']),cost))
+                        for prepared,outcome in zip(resized,_forecast_candidates([normal_payload(p) for p in resized])):
+                            score_exact(prepared,outcome)
+                        stress(resized)
+                        verified_plans.extend([*tested,*resized])
+                        updated=select_balanced_candidate([p[0] for p in verified_plans],competition=competition_active)
+                        if updated is champion:
+                            break
+                    verified_candidates = [p[0] for p in verified_plans]
+                    expand_late = False
+                else:
+                    # Refine a few plans using settled sales, not visible CPI.
+                    # Different output can change the weighted price and the
+                    # second pass, so every refinement gets a fresh full forecast.
+                    refinements = []
+                    refinement_keys = set()
+                    full_group_budgets = {}
+                    if prepared_finalists and candidate_city_data and not late_disruptor:
+                        # Compare city-specific prices and bids using the same
+                        # exact settlement as the existing uniform grid.
+                        bid_cities = candidate_city_data
+                        field = {entry["company_id"]: entry for row in bid_cities for entry in row[6][:-1]}
+                        stretch = 1.22 + (company_id % 11) * .025
+                        over_ma = _super_index_overbid(ma_threshold, 0., [r["ma_index"] for r in field.values()], stretch)
+                        over_qi = _super_index_overbid(qi_line, 0., [r["qi_index"] for r in field.values()], stretch)
+                        priority = sorted(bid_cities, key=lambda row: (
+                            baseline_city_sales.get(str(markets[row[0]]["city"]), 0.) - row[7] * 1.12,
+                            (row[0] - company_id) % len(markets),
+                        ))
+                        focus_count = 3 if len(priority) > 4 else 2
+                        focus = {row[0] for row in priority[:focus_count]}
+                        ranked = sorted(prepared_finalists, key=lambda p: (p[0]["predicted_profit"], p[0]["risk_profit"]), reverse=True)
+                        seeds = [ranked[0]]
+                        premium_seed = next((p for p in ranked if any(
+                            p[1][str(markets[i]["city"])]["price"] >= cap * .80 for i, cap, *_ in bid_cities)), None)
+                        growth_seed = max(ranked, key=lambda p: (
+                            p[0]["predicted_profit"] + .10 * p[0]["predicted_revenue"]
+                            if p[0]["sell_ratio"] >= .78 else float("-inf"), p[2],
+                        ))
+                        for seed in (premium_seed, growth_seed):
+                            if seed is not None and all(seed[0] is not item[0] for item in seeds):
+                                seeds.append(seed)
+
+                        low_seed = next((p for p in ranked if p[0].get("low_pool_probe")), None)
+                        if low_seed is not None and len(bid_cities) > 1:
+                            low, low_routes, available, _ = low_seed
+                            # Use actual price-pool/secondary capacity to concentrate
+                            # discounts. Empty headroom in another city earns no
+                            # money; let that city bid higher and use local MI.
+                            high, high_routes, _, _ = premium_seed or ranked[0]
+                            by_city = {str(markets[i]["city"]): (i, cap, cost)
+                                       for i, cap, _, cost, *_ in bid_cities}
+                            price_options = [
+                                (city, units, units * max(0., low_routes[city]["price"] - by_city[city][2]))
+                                for city, units in low["low_pool_capacity"].items() if units > 0
+                            ]
+                            for cheap in _super_low_pool_subsets(price_options, available):
+                                premium = sorted(set(by_city) - cheap, key=lambda city: (
+                                    -high["forecast_city_sold"].get(city, 0.) * high_routes[city]["price"],
+                                    -float(markets[by_city[city][0]]["population"])
+                                    * float(markets[by_city[city][0]]["penetration"]), city,
+                                ))
+                                if not premium:
+                                    continue
+                                for targeted_mi in (False, True) if use_mi else (False,):
+                                    ma, qi = (0., 0.) if targeted_mi else (float(high["ma"]), float(high["qi"]))
+                                    routes = {city: dict(route) for city, route in high_routes.items()}
+                                    for city in cheap:
+                                        routes[city].update(price=low_routes[city]["price"], marketing=0.)
+                                    for city in premium:
+                                        i, cap, cost = by_city[city]
+                                        route = routes[city]
+                                        route["price"] = round(min(cap, max(
+                                            price_min, cost * 1.03, route["price"],
+                                            previous_prices[i] + 80 + (company_id * 137 + i * 41) % 133,
+                                        )), 2)
+                                        if targeted_mi:
+                                            route["marketing"] = 0.
+                                            if city in premium[:focus_count]:
+                                                *_, small, strong = _super_city_bid_options(
+                                                    quote=route["price"], cap=cap, minimum=floors[i],
+                                                    average=previous_prices[i], price_power=price_power,
+                                                    allow_low=False, rivals=rival_metrics[i],
+                                                    threshold=mi_thresholds[i], agents=route["agents"],
+                                                    seed=company_id * 137 + i * 41 + official_round * 59,
+                                                )
+                                                allowance = cash_budget * .24 / min(focus_count, len(premium))
+                                                route["marketing"] = strong if strong <= allowance else min(small, allowance)
+                                    marketing = {i: routes[city]["marketing"] for city, (i, _, _) in by_city.items()}
+                                    ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
+                                    budget_key = (ma, qi, tuple(sorted(marketing.items())))
+                                    if budget_key not in full_group_budgets:
+                                        full_group_budgets[budget_key] = _max_budgeted_groups(
+                                            cash_budget, group["products"], formula_groups, budget_for,
+                                        )
+                                    limit, max_budget = full_group_budgets[budget_key]
+                                    prices = {city: route["price"] for city, route in routes.items()}
+                                    covered = sum(low["low_pool_capacity"][city] for city in cheap)
+                                    premium_sold = sum(high["forecast_city_sold"].get(city, 0.) for city in premium)
+                                    sales_groups = max(0, math.ceil((covered + premium_sold - old_products) / group["products"]))
+                                    for count in sorted({limit, min(limit, sales_groups)}):
+                                        key = ("split_price_pool", budget_key, count, tuple(prices.items()))
+                                        if count < 0 or (not count and not old_products) or key in refinement_keys:
+                                            continue
+                                        refinement_keys.add(key)
+                                        output = math.floor(count * group["products"])
+                                        refinements.append(({
+                                            **pure, "ma": ma, "qi": qi, "groups": count,
+                                            "marketing": marketing, "marketing_total": sum(marketing.values()),
+                                            "resolved_city_prices": prices, "split_price_pool": tuple(sorted(cheap)),
+                                            "budget_max_output": count == limit,
+                                        }, routes, old_products + output, max_budget if count == limit else budget_for(output)))
+
+                        for candidate, cities, _, _ in seeds:
+                            options = {}
+                            for index, cap, unlocked, direct_cost, *_ in bid_cities:
+                                city = str(markets[index]["city"])
+                                options[index] = _super_city_bid_options(
+                                    quote=cities[city]["price"], cap=cap,
+                                    minimum=max(price_min, direct_cost * 1.03),
+                                    average=previous_prices[index], price_power=price_power,
+                                    allow_low=unlocked, rivals=rival_metrics[index],
+                                    threshold=mi_thresholds[index], agents=cities[city]["agents"],
+                                    seed=company_id * 137 + index * 41 + official_round * 59,
+                                )
+                            base_ma, base_qi = float(candidate["ma"]), float(candidate["qi"])
+                            variants = [
+                                ("mild", base_ma, base_qi, 1.), ("discount", base_ma, base_qi, 1.25),
+                                ("price_only", 0., 0., 1.42),
+                                ("lean", ma_threshold * (.12 + (company_id % 7) * .025),
+                                 qi_line * .22 if use_qi else 0., 1.35),
+                                ("ma_push", max(base_ma * stretch, over_ma), base_qi, 1.13),
+                            ]
+                            if use_qi:
+                                variants.append(("qi_push", base_ma, max(base_qi * stretch, over_qi), 1.13))
+                            if plan_index >= 2:
+                                variants.extend((
+                                    ("mi_push", base_ma, base_qi, 1.14),
+                                    ("mi_trim", base_ma, base_qi, 1.25),
+                                    ("mi_shift", base_ma, base_qi, 1.05),
+                                    ("mi_discount", min(base_ma, ma_threshold), min(base_qi, qi_line), 1.30),
+                                    ("mixed_push", max(base_ma * 1.12, over_ma),
+                                     max(base_qi * 1.12, over_qi) if use_qi else 0., 1.10),
+                                ))
+                            # Move some existing MI from low-converting cities to
+                            # promising ones without raising total MI spend.
+                            city_sales = candidate["forecast_city_sold"]
+                            mi_order = sorted(priority, key=lambda row: (
+                                -city_sales.get(str(markets[row[0]]["city"]), 0.)
+                                * cities[str(markets[row[0]]["city"])]["price"]
+                                / max(1., cities[str(markets[row[0]]["city"])]["marketing"] + mi_thresholds[row[0]] * .35),
+                            ))
+                            mi_receivers = {row[0] for row in mi_order[:focus_count]}
+                            mi_donations = {
+                                i: cities[str(markets[i]["city"])]["marketing"] * .35
+                                for i in options if i not in mi_receivers
+                            }
+                            mi_reassigned = sum(mi_donations.values())
+                            if not mi_reassigned:
+                                variants = [variant for variant in variants if variant[0] != "mi_shift"]
+                            for kind, ma, qi, scale in variants:
+                                revised = {city: dict(route) for city, route in cities.items()}
+                                for i, (mild, medium, premium, deep, small, strong) in options.items():
+                                    route = revised[str(markets[i]["city"])]
+                                    focused = i in focus
+                                    if kind == "mild":
+                                        route["price"] = mild
+                                    elif kind == "discount":
+                                        route["price"] = medium if focused else mild
+                                    elif kind == "price_only":
+                                        route.update(price=deep if focused else medium, marketing=0.)
+                                    elif kind == "mi_trim":
+                                        # A small markdown may replace expensive MI;
+                                        # keep only the more relevant local bids.
+                                        route["price"] = mild if route["marketing"] else route["price"]
+                                        route["marketing"] = min(route["marketing"], small) if focused else route["marketing"] * .65
+                                    elif kind == "mi_shift":
+                                        if i in mi_receivers:
+                                            route["marketing"] += mi_reassigned / len(mi_receivers)
+                                        else:
+                                            route["marketing"] -= mi_donations[i]
+                                            route["price"] = mild
+                                    elif kind in {"lean", "mi_discount"}:
+                                        deep_mix = kind == "mi_discount"
+                                        route["price"] = (deep if deep_mix else medium) if focused else mild
+                                        allowance = cash_budget * (.27 if deep_mix else .09) / max(1, len(focus))
+                                        route["marketing"] = min(strong if deep_mix else small, allowance) if focused and plan_index >= 2 else 0.
+                                    else:
+                                        route["price"] = premium if focused else route["price"]
+                                        if kind in {"mi_push", "mixed_push"} and focused:
+                                            bid = max(strong, route["marketing"] * stretch)
+                                            route["marketing"] = max(route["marketing"], min(bid, cash_budget * .32 / max(1, len(focus))))
+
+                                marketing = {i: revised[str(markets[i]["city"])]["marketing"] for i in options}
                                 ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
                                 budget_key = (ma, qi, tuple(sorted(marketing.items())))
                                 if budget_key not in full_group_budgets:
                                     full_group_budgets[budget_key] = _max_budgeted_groups(
-                                        cash_budget, group["products"], formula_groups, budget_for,
+                                        cash_budget, group["products"], max(candidate["groups"], formula_groups), budget_for,
                                     )
                                 limit, max_budget = full_group_budgets[budget_key]
-                                prices = {city: route["price"] for city, route in routes.items()}
-                                covered = sum(low["low_pool_capacity"][city] for city in cheap)
-                                premium_sold = sum(high["forecast_city_sold"].get(city, 0.) for city in premium)
-                                sales_groups = max(0, math.ceil((covered + premium_sold - old_products) / group["products"]))
-                                for count in sorted({limit, min(limit, sales_groups)}):
-                                    key = ("split_price_pool", budget_key, count, tuple(prices.items()))
+                                groups_to_try = {min(max(1, math.ceil(candidate["groups"] * scale)), limit)}
+                                if kind in {"discount", "price_only", "lean", "mi_trim", "mi_discount", "mixed_push"}:
+                                    groups_to_try.add(limit)
+                                prices = {city: route["price"] for city, route in revised.items()}
+                                for count in sorted(groups_to_try):
+                                    key = ("city_bid", budget_key, count, tuple(prices.items()))
                                     if count < 0 or (not count and not old_products) or key in refinement_keys:
                                         continue
                                     refinement_keys.add(key)
                                     output = math.floor(count * group["products"])
                                     refinements.append(({
-                                        **pure, "ma": ma, "qi": qi, "groups": count,
+                                        **{k: v for k, v in candidate.items() if k not in (
+                                            "low_pool_probe", "low_pool_capacity",
+                                        )},
+                                        "ma": ma, "qi": qi, "groups": count,
                                         "marketing": marketing, "marketing_total": sum(marketing.values()),
-                                        "resolved_city_prices": prices, "split_price_pool": tuple(sorted(cheap)),
-                                        "budget_max_output": count == limit,
-                                    }, routes, old_products + output, max_budget if count == limit else budget_for(output)))
-
-                    for candidate, cities, _, _ in seeds:
-                        options = {}
-                        for index, cap, unlocked, direct_cost, *_ in bid_cities:
-                            city = str(markets[index]["city"])
-                            options[index] = _super_city_bid_options(
-                                quote=cities[city]["price"], cap=cap,
-                                minimum=max(price_min, direct_cost * 1.03),
-                                average=previous_prices[index], price_power=price_power,
-                                allow_low=unlocked, rivals=rival_metrics[index],
-                                threshold=mi_thresholds[index], agents=cities[city]["agents"],
-                                seed=company_id * 137 + index * 41 + official_round * 59,
-                            )
-                        base_ma, base_qi = float(candidate["ma"]), float(candidate["qi"])
-                        variants = [
-                            ("mild", base_ma, base_qi, 1.), ("discount", base_ma, base_qi, 1.25),
-                            ("price_only", 0., 0., 1.42),
-                            ("lean", ma_threshold * (.12 + (company_id % 7) * .025),
-                             qi_line * .22 if use_qi else 0., 1.35),
-                            ("ma_push", max(base_ma * stretch, over_ma), base_qi, 1.13),
-                        ]
-                        if use_qi:
-                            variants.append(("qi_push", base_ma, max(base_qi * stretch, over_qi), 1.13))
-                        if plan_index >= 2:
-                            variants.extend((
-                                ("mi_push", base_ma, base_qi, 1.14),
-                                ("mi_trim", base_ma, base_qi, 1.25),
-                                ("mi_shift", base_ma, base_qi, 1.05),
-                                ("mi_discount", min(base_ma, ma_threshold), min(base_qi, qi_line), 1.30),
-                                ("mixed_push", max(base_ma * 1.12, over_ma),
-                                 max(base_qi * 1.12, over_qi) if use_qi else 0., 1.10),
-                            ))
-                        # Move some existing MI from low-converting cities to
-                        # promising ones without raising total MI spend.
-                        city_sales = candidate["forecast_city_sold"]
-                        mi_order = sorted(priority, key=lambda row: (
-                            -city_sales.get(str(markets[row[0]]["city"]), 0.)
-                            * cities[str(markets[row[0]]["city"])]["price"]
-                            / max(1., cities[str(markets[row[0]]["city"])]["marketing"] + mi_thresholds[row[0]] * .35),
+                                        "resolved_city_prices": prices, "budget_max_output": count == limit,
+                                    }, revised, old_products + output, max_budget if count == limit else budget_for(output)))
+                    expand_late = (not late_disruptor and not competitive_mode
+                                   and official_round >= max(4, math.ceil(total_rounds * .60)))
+                    if expand_late:
+                        # Start from actual plans that sell out. Try scaling output
+                        # and testing different city-level bids, not buying the
+                        # same MA/QI/MI ratios in every market.
+                        seeds = sorted(
+                            (p for p in prepared_finalists if p[0]["sell_ratio"] >= .95 and p[0]["predicted_profit"] > 0),
+                            key=lambda p: float(p[0]["predicted_profit"]), reverse=True,
+                        )
+                        unique = set()
+                        for candidate, cities, _, _ in seeds:
+                            key = (candidate["ma"], candidate["qi"], tuple(
+                                (city, v["price"], v["marketing"]) for city, v in cities.items()))
+                            if key in unique:
+                                continue
+                            unique.add(key)
+                            if len(unique) > 3:
+                                break
+                            ma_index_target, qi_index_target = float(candidate["ma"]), float(candidate["qi"])
+                            if not cities:
+                                continue
+                            own_order = sorted(cities, key=lambda city: (
+                                -max(0., next(m["market_size"] for m in forecast_markets if m["city"] == city)
+                                     - baseline_city_sales[city]), city))
+                            emphasis = (own_order[:max(1,len(own_order)//2)] if profile % 3 != 2
+                                        else own_order[::2])
+                            for scale in (1.18, 1.42):
+                                for diversify in (False, True):
+                                    count = max(int(candidate["groups"])+1, math.ceil(candidate["groups"]*scale))
+                                    output = int(math.floor(count*group["products"]))
+                                    revised = {city: dict(route) for city, route in cities.items()}
+                                    if diversify:
+                                        for city in emphasis:
+                                            route = revised[city]
+                                            if profile % 3 != 1:
+                                                route["price"] = max(price_min, route["price"] * (.99 if profile % 3 == 0 else .975))
+                                            if profile % 3 != 0:
+                                                route["marketing"] *= 1.15
+                                    marketing = {i: revised[str(markets[i]["city"])]["marketing"] for i in selected
+                                                 if str(markets[i]["city"]) in revised}
+                                    marketing_targets = marketing
+                                    cost = budget_for(output)
+                                    if float(cost["total"]) <= cash_budget + 1e-9:
+                                        refinements.append(({**candidate, "groups": count, "marketing": marketing,
+                                                              "expansion_probe": True,
+                                                              "resolved_city_prices": {city: route["price"] for city, route in revised.items()}},
+                                                             revised, old_products+output, cost))
+                    lean = sorted(
+                        (p for p in prepared_finalists if p[0].get("lean_secondary_route")),
+                        key=lambda p: float(p[0]["predicted_profit"]), reverse=True,
+                    )[:10]
+                    for candidate, own_cities, available, _ in lean:
+                        sold = float(candidate["predicted_sold"])
+                        if sold <= 0 or available - sold < group["products"]:
+                            continue
+                        count = max(0, math.ceil((sold - old_products) / group["products"]))
+                        key = (count, candidate["ma"], candidate["qi"], tuple(
+                            (city, route["price"], route["marketing"]) for city, route in own_cities.items()
                         ))
-                        mi_receivers = {row[0] for row in mi_order[:focus_count]}
-                        mi_donations = {
-                            i: cities[str(markets[i]["city"])]["marketing"] * .35
-                            for i in options if i not in mi_receivers
-                        }
-                        mi_reassigned = sum(mi_donations.values())
-                        if not mi_reassigned:
-                            variants = [variant for variant in variants if variant[0] != "mi_shift"]
-                        for kind, ma, qi, scale in variants:
-                            revised = {city: dict(route) for city, route in cities.items()}
-                            for i, (mild, medium, premium, deep, small, strong) in options.items():
-                                route = revised[str(markets[i]["city"])]
-                                focused = i in focus
-                                if kind == "mild":
-                                    route["price"] = mild
-                                elif kind == "discount":
-                                    route["price"] = medium if focused else mild
-                                elif kind == "price_only":
-                                    route.update(price=deep if focused else medium, marketing=0.)
-                                elif kind == "mi_trim":
-                                    # A small markdown may replace expensive MI;
-                                    # keep only the more relevant local bids.
-                                    route["price"] = mild if route["marketing"] else route["price"]
-                                    route["marketing"] = min(route["marketing"], small) if focused else route["marketing"] * .65
-                                elif kind == "mi_shift":
-                                    if i in mi_receivers:
-                                        route["marketing"] += mi_reassigned / len(mi_receivers)
-                                    else:
-                                        route["marketing"] -= mi_donations[i]
-                                        route["price"] = mild
-                                elif kind in {"lean", "mi_discount"}:
-                                    deep_mix = kind == "mi_discount"
-                                    route["price"] = (deep if deep_mix else medium) if focused else mild
-                                    allowance = cash_budget * (.27 if deep_mix else .09) / max(1, len(focus))
-                                    route["marketing"] = min(strong if deep_mix else small, allowance) if focused and plan_index >= 2 else 0.
-                                else:
-                                    route["price"] = premium if focused else route["price"]
-                                    if kind in {"mi_push", "mixed_push"} and focused:
-                                        bid = max(strong, route["marketing"] * stretch)
-                                        route["marketing"] = max(route["marketing"], min(bid, cash_budget * .32 / max(1, len(focus))))
+                        if key in refinement_keys or count >= candidate["groups"]:
+                            continue
+                        refinement_keys.add(key)
+                        ma_index_target = float(candidate["ma"])
+                        qi_index_target = float(candidate["qi"])
+                        marketing_targets = dict(candidate["marketing"])
+                        output = int(math.floor(count * group["products"]))
+                        budget_at_sales = budget_for(output)
+                        if float(budget_at_sales["total"]) <= cash_budget + 1e-9:
+                            refinements.append((
+                                {**candidate, "groups": count}, own_cities,
+                                old_products + output, budget_at_sales,
+                            ))
 
-                            marketing = {i: revised[str(markets[i]["city"])]["marketing"] for i in options}
-                            ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
-                            budget_key = (ma, qi, tuple(sorted(marketing.items())))
-                            if budget_key not in full_group_budgets:
-                                full_group_budgets[budget_key] = _max_budgeted_groups(
-                                    cash_budget, group["products"], max(candidate["groups"], formula_groups), budget_for,
+                    if late_disruptor:
+                        flat_seeds = sorted(
+                            (p for p in prepared_finalists
+                             if p[0].get("uniform_late_price") and p[0]["low_price_sold"] > 0),
+                            key=lambda p: abs(float(p[0]["predicted_profit"])),
+                        )[:3]
+                        for candidate, own_cities, available, cost in flat_seeds:
+                            revenue = float(candidate["predicted_revenue"])
+                            if revenue <= 0:
+                                continue
+                            # Find the near break-even quote at the observed sales
+                            # mix. This is a probe, not an assumption of monotone CPI.
+                            cost_to_cover = (
+                                float(cost["total"]) + forecast_interest
+                                + float(candidate["predicted_transport"])
+                            )
+                            for margin in (.001, .005):
+                                scale = (1 + margin) * cost_to_cover / revenue
+                                adjusted = {
+                                    city: {**route, "price": min(
+                                        city_caps_by_name[city],
+                                        max(price_min, float(route["price"]) * scale),
+                                    )}
+                                    for city, route in own_cities.items()
+                                }
+                                key = (
+                                    candidate["groups"],
+                                    tuple(round(float(route["price"]), 4) for route in adjusted.values()),
                                 )
-                            limit, max_budget = full_group_budgets[budget_key]
-                            groups_to_try = {min(max(1, math.ceil(candidate["groups"] * scale)), limit)}
-                            if kind in {"discount", "price_only", "lean", "mi_trim", "mi_discount", "mixed_push"}:
-                                groups_to_try.add(limit)
-                            prices = {city: route["price"] for city, route in revised.items()}
-                            for count in sorted(groups_to_try):
-                                key = ("city_bid", budget_key, count, tuple(prices.items()))
-                                if count < 0 or (not count and not old_products) or key in refinement_keys:
+                                if key in refinement_keys:
                                     continue
                                 refinement_keys.add(key)
-                                output = math.floor(count * group["products"])
-                                refinements.append(({
-                                    **{k: v for k, v in candidate.items() if k not in (
-                                        "low_pool_probe", "low_pool_capacity",
-                                    )},
-                                    "ma": ma, "qi": qi, "groups": count,
-                                    "marketing": marketing, "marketing_total": sum(marketing.values()),
-                                    "resolved_city_prices": prices, "budget_max_output": count == limit,
-                                }, revised, old_products + output, max_budget if count == limit else budget_for(output)))
-                expand_late = (not late_disruptor and not competitive_mode
-                               and official_round >= max(4, math.ceil(total_rounds * .60)))
-                if expand_late:
-                    # Start from actual plans that sell out. Try scaling output
-                    # and testing different city-level bids, not buying the
-                    # same MA/QI/MI ratios in every market.
-                    seeds = sorted(
-                        (p for p in prepared_finalists if p[0]["sell_ratio"] >= .95 and p[0]["predicted_profit"] > 0),
-                        key=lambda p: float(p[0]["predicted_profit"]), reverse=True,
-                    )
-                    unique = set()
-                    for candidate, cities, _, _ in seeds:
-                        key = (candidate["ma"], candidate["qi"], tuple(
-                            (city, v["price"], v["marketing"]) for city, v in cities.items()))
-                        if key in unique:
-                            continue
-                        unique.add(key)
-                        if len(unique) > 3:
-                            break
-                        ma_index_target, qi_index_target = float(candidate["ma"]), float(candidate["qi"])
-                        if not cities:
-                            continue
-                        own_order = sorted(cities, key=lambda city: (
-                            -max(0., next(m["market_size"] for m in forecast_markets if m["city"] == city)
-                                 - baseline_city_sales[city]), city))
-                        emphasis = (own_order[:max(1,len(own_order)//2)] if profile % 3 != 2
-                                    else own_order[::2])
-                        for scale in (1.18, 1.42):
-                            for diversify in (False, True):
-                                count = max(int(candidate["groups"])+1, math.ceil(candidate["groups"]*scale))
-                                output = int(math.floor(count*group["products"]))
-                                revised = {city: dict(route) for city, route in cities.items()}
-                                if diversify:
-                                    for city in emphasis:
-                                        route = revised[city]
-                                        if profile % 3 != 1:
-                                            route["price"] = max(price_min, route["price"] * (.99 if profile % 3 == 0 else .975))
-                                        if profile % 3 != 0:
-                                            route["marketing"] *= 1.15
-                                marketing = {i: revised[str(markets[i]["city"])]["marketing"] for i in selected
-                                             if str(markets[i]["city"]) in revised}
-                                marketing_targets = marketing
-                                cost = budget_for(output)
-                                if float(cost["total"]) <= cash_budget + 1e-9:
-                                    refinements.append(({**candidate, "groups": count, "marketing": marketing,
-                                                          "expansion_probe": True,
-                                                          "resolved_city_prices": {city: route["price"] for city, route in revised.items()}},
-                                                         revised, old_products+output, cost))
-                lean = sorted(
-                    (p for p in prepared_finalists if p[0].get("lean_secondary_route")),
-                    key=lambda p: float(p[0]["predicted_profit"]), reverse=True,
-                )[:10]
-                for candidate, own_cities, available, _ in lean:
-                    sold = float(candidate["predicted_sold"])
-                    if sold <= 0 or available - sold < group["products"]:
-                        continue
-                    count = max(0, math.ceil((sold - old_products) / group["products"]))
-                    key = (count, candidate["ma"], candidate["qi"], tuple(
-                        (city, route["price"], route["marketing"]) for city, route in own_cities.items()
-                    ))
-                    if key in refinement_keys or count >= candidate["groups"]:
-                        continue
-                    refinement_keys.add(key)
-                    ma_index_target = float(candidate["ma"])
-                    qi_index_target = float(candidate["qi"])
-                    marketing_targets = dict(candidate["marketing"])
-                    output = int(math.floor(count * group["products"]))
-                    budget_at_sales = budget_for(output)
-                    if float(budget_at_sales["total"]) <= cash_budget + 1e-9:
-                        refinements.append((
-                            {**candidate, "groups": count}, own_cities,
-                            old_products + output, budget_at_sales,
-                        ))
+                                refinements.append((
+                                    {**candidate, "resolved_city_prices": {
+                                        city: route["price"] for city, route in adjusted.items()
+                                    }},
+                                    adjusted, available, cost,
+                                ))
+                    if use_mi and prepared_finalists and not late_disruptor:
+                        # The cheap primary-only ranking can discard a large bid
+                        # before shared inventory/secondary sales reveal its value.
+                        # Reserve exact forecasts for contribution-sized city bids,
+                        # including a lean MI-led plan and full affordable output.
+                        pressure_seed = max(prepared_finalists,
+                            key=lambda p: float(p[0]["predicted_profit"]))
+                        candidate, source_routes, _, _ = pressure_seed
+                        city_data = {str(markets[i]["city"]): (i, cap, cost, size)
+                                     for i, cap, _, cost, _, _, _, size, *_ in candidate_city_data}
+                        for lean_mi in (False, True):
+                            ma = 1. if lean_mi else float(candidate["ma"])
+                            qi = 0. if lean_mi else float(candidate["qi"])
+                            routes = {city: dict(route) for city, route in source_routes.items()}
+                            if lean_mi:
+                                for city, route in routes.items():
+                                    route['marketing'] = 0.
+                                    route['price'] = min(city_data[city][1], max(
+                                        price_min, route['price'], city_data[city][1] * .95,
+                                        city_data[city][2] * 1.03))
+                            marketing = {city_data[city][0]: route['marketing']
+                                         for city, route in routes.items()}
+                            ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
+                            minimum = budget_for(int(math.floor(group['products'])))
+                            cash_for_mi = max(0., cash_budget - float(minimum['total'])
+                                              + sum(marketing.values()))
+                            opportunities = {}
+                            for city, route in routes.items():
+                                i, cap, cost, size = city_data[city]
+                                rivals = [max(0., float(r['mi_effective'])) for r in rival_metrics[i]]
+                                opportunities[i] = dict(
+                                    unit_margin=max(0., float(route['price']) - cost),
+                                    target_units=float(size) * .20,
+                                    agents=route['agents'], marketing=route['marketing'],
+                                    rival_peak=max(rivals, default=0.), rival_total=sum(rivals),
+                                )
+                            for bid in mi_city_pressure_bids(opportunities, cash_for_mi):
+                                revised = {city: dict(route) for city, route in routes.items()}
+                                for city, route in revised.items():
+                                    i = city_data[city][0]
+                                    if i in bid:
+                                        route['marketing'] = max(route['marketing'], bid[i])
+                                marketing = {city_data[city][0]: route['marketing']
+                                             for city, route in revised.items()}
+                                ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
+                                budget_key = (ma, qi, tuple(sorted(marketing.items())))
+                                if budget_key not in full_group_budgets:
+                                    full_group_budgets[budget_key] = _max_budgeted_groups(
+                                        cash_budget, group['products'], formula_groups, budget_for)
+                                limit, maximum = full_group_budgets[budget_key]
+                                if limit < 0:
+                                    continue
+                                # Compare selling the newly contested city pool
+                                # with spending the remaining funds on full groups.
+                                target = max(float(old_products), float(candidate['predicted_sold'])
+                                    + sum(opportunities[i]['target_units'] for i in bid)
+                                    - sum(candidate['forecast_city_sold'].get(city, 0.)
+                                          for city in routes if city_data[city][0] in bid))
+                                fitted = min(limit, max(0, math.ceil((target - old_products) / group['products'])))
+                                for count in sorted({limit, fitted}):
+                                    if not count and not old_products:
+                                        continue
+                                    prices = {city: route['price'] for city, route in revised.items()}
+                                    key = ('mi_pressure', budget_key, count, tuple(prices.items()))
+                                    if key in refinement_keys:
+                                        continue
+                                    refinement_keys.add(key)
+                                    cost = maximum if count == limit else budget_for(math.floor(count * group['products']))
+                                    if float(cost['total']) > cash_budget + 1e-9:
+                                        continue
+                                    refinements.append(({
+                                        **candidate, 'ma': ma, 'qi': qi, 'groups': count,
+                                        'marketing': marketing, 'marketing_total': sum(marketing.values()),
+                                        'resolved_city_prices': prices, 'mi_pressure': tuple(sorted(bid)),
+                                        'budget_max_output': count == limit,
+                                    }, revised, old_products + math.floor(count * group['products']), cost))
+                    refinement_payloads = [
+                        dict(forecast_args, players=[
+                            *rival_player_list,
+                            {"company_id": company_id, "available": available,
+                             "ma_index": float(candidate["ma"]), "qi_index": float(candidate["qi"]),
+                             "ma_multiplier": ma_multiplier,
+                             "cities": cities},
+                        ])
+                        for candidate, cities, available, _ in refinements
+                    ]
+                    for prepared, after_forecast in zip(
+                        refinements, _forecast_candidates(refinement_payloads),
+                    ):
+                        score_exact(prepared, after_forecast)
 
-                if late_disruptor:
-                    flat_seeds = sorted(
-                        (p for p in prepared_finalists
-                         if p[0].get("uniform_late_price") and p[0]["low_price_sold"] > 0),
-                        key=lambda p: abs(float(p[0]["predicted_profit"])),
-                    )[:3]
-                    for candidate, own_cities, available, cost in flat_seeds:
-                        revenue = float(candidate["predicted_revenue"])
-                        if revenue <= 0:
-                            continue
-                        # Find the near break-even quote at the observed sales
-                        # mix. This is a probe, not an assumption of monotone CPI.
-                        cost_to_cover = (
-                            float(cost["total"]) + forecast_interest
-                            + float(candidate["predicted_transport"])
-                        )
-                        for margin in (.001, .005):
-                            scale = (1 + margin) * cost_to_cover / revenue
-                            adjusted = {
-                                city: {**route, "price": min(
-                                    city_caps_by_name[city],
-                                    max(price_min, float(route["price"]) * scale),
-                                )}
-                                for city, route in own_cities.items()
-                            }
-                            key = (
-                                candidate["groups"],
-                                tuple(round(float(route["price"]), 4) for route in adjusted.values()),
-                            )
-                            if key in refinement_keys:
+                    # Reconciled cases show that a larger MI amount is neither a
+                    # guaranteed sale nor a fixed expense ratio. Search the local
+                    # marginal return in both directions, retaining every original
+                    # candidate. Each bid re-budgets complete production groups.
+                    coach_prepared = [*prepared_finalists, *refinements]
+                    coach_keys = set()
+                    if use_mi and coach_prepared and not late_disruptor:
+                        city_indices = {str(markets[i]['city']): i for i in selected}
+                        for pass_no in range(2):
+                            seed = max(coach_prepared, key=lambda p: float(p[0]['predicted_profit']))
+                            source, source_routes, _, _ = seed
+                            ma, qi = float(source['ma']), float(source['qi'])
+                            base_marketing = {city_indices[city]: float(route['marketing'])
+                                              for city, route in source_routes.items()}
+                            focus = sorted(source_routes, key=lambda city: (
+                                float(source['forecast_city_sold'].get(city, 0.)) * float(source_routes[city]['price']),
+                                float(source_routes[city]['marketing']), city,
+                            ), reverse=True)[:2]
+                            probes = []
+                            for city in focus:
+                                index = city_indices[city]
+                                current = base_marketing[index]
+                                ma_index_target, qi_index_target, marketing_targets = ma, qi, base_marketing
+                                minimum = budget_for(int(math.floor(group['products'])))
+                                spendable = max(0., cash_budget - float(minimum['total']) + current)
+                                for amount in marginal_mi_amounts(current, spendable, mi_thresholds.get(index, 0.), pass_no):
+                                    marketing = {**base_marketing, index: amount}
+                                    ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
+                                    limit, maximum = _max_budgeted_groups(
+                                        cash_budget, group['products'], formula_groups, budget_for)
+                                    if limit < 0:
+                                        continue
+                                    routes = {name: dict(route) for name, route in source_routes.items()}
+                                    routes[city]['marketing'] = amount
+                                    for count in sorted({limit, min(limit, int(source['groups']))}):
+                                        if not count and not old_products:
+                                            continue
+                                        key = (ma, qi, count, tuple(sorted(marketing.items())),
+                                               tuple((name, route['price']) for name, route in sorted(routes.items())))
+                                        if key in coach_keys:
+                                            continue
+                                        coach_keys.add(key)
+                                        cost = maximum if count == limit else budget_for(math.floor(count * group['products']))
+                                        if float(cost['total']) > cash_budget + 1e-9:
+                                            continue
+                                        proposal = {**source, 'groups': count, 'marketing': marketing,
+                                                    'marketing_total': sum(marketing.values()),
+                                                    'marginal_mi_probe': city}
+                                        probes.append((proposal, routes,
+                                                       old_products + math.floor(count * group['products']), cost))
+                            payloads = [dict(forecast_args, players=[*rival_player_list, {
+                                'company_id': company_id, 'available': available,
+                                'ma_index': ma, 'qi_index': qi, 'cities': routes,
+                            }]) for _, routes, available, _ in probes]
+                            for prepared, outcome in zip(probes, _forecast_candidates(payloads)):
+                                score_exact(prepared, outcome)
+                            coach_prepared.extend(probes)
+
+                    # Unlike the old flat revenue haircut, these counterfactuals
+                    # re-run the actual CPI, city order and both secondary pools.
+                    # Only four near-best finalists and two bounded responses are
+                    # tested. Rivals redirect funded MI, never receive extra cash,
+                    # agents or stock. Stored rival decisions remain untouched.
+                    if coach_prepared and not late_disruptor and not competitive_mode:
+                        ranked = sorted(coach_prepared, key=lambda p: float(p[0]['predicted_profit']), reverse=True)
+                        floor = max(0., float(ranked[0][0]['predicted_profit']) * .98)
+                        near = [p for p in ranked if float(p[0]['predicted_profit']) >= floor]
+                        response_seeds = []
+                        if near:
+                            # Test different economic routes, not four copies of
+                            # adjacent points on the same investment ray.
+                            for seed in (near[0], max(near, key=lambda p: float(p[0].get('mi_capture', 0.))),
+                                         max(near, key=lambda p: float(p[0]['sell_ratio'])),
+                                         min(near, key=lambda p: float(p[3]['total'])), *near):
+                                if all(seed[0] is not saved[0] for saved in response_seeds):
+                                    response_seeds.append(seed)
+                                if len(response_seeds) >= 4:
+                                    break
+                        tested, response_payloads, response_jobs = set(), [], []
+                        for prepared in response_seeds:
+                            candidate, routes, available, cost = prepared
+                            if float(candidate['predicted_profit']) < floor or id(candidate) in tested:
                                 continue
-                            refinement_keys.add(key)
-                            refinements.append((
-                                {**candidate, "resolved_city_prices": {
-                                    city: route["price"] for city, route in adjusted.items()
-                                }},
-                                adjusted, available, cost,
-                            ))
-                refinement_payloads = [
-                    dict(forecast_args, players=[
-                        *rival_player_list,
-                        {"company_id": company_id, "available": available,
-                         "ma_index": float(candidate["ma"]), "qi_index": float(candidate["qi"]),
-                         "cities": cities},
-                    ])
-                    for candidate, cities, available, _ in refinements
-                ]
-                for prepared, after_forecast in zip(
-                    refinements, _forecast_candidates(refinement_payloads),
-                ):
-                    score_exact(prepared, after_forecast)
+                            tested.add(id(candidate))
+                            for label, field in rival_response_fields(
+                                rival_player_list, routes, candidate['forecast_city_sold'], price_min,
+                            ):
+                                response_payloads.append(dict(forecast_args, players=[*field, {
+                                    'company_id': company_id, 'available': available,
+                                    'ma_index': float(candidate['ma']), 'qi_index': float(candidate['qi']),
+                                    'cities': routes,
+                                }]))
+                                response_jobs.append((label, prepared))
+                            if len(tested) >= 4:
+                                break
+                        for (label, prepared), outcome in zip(response_jobs, _forecast_candidates(response_payloads)):
+                            candidate, routes, available, cost = prepared
+                            own = outcome['companies'][company_id]
+                            scenario = _apply_super_settlement_forecast(
+                                {}, own, routes, candidate_available=available, home_city=home,
+                                transportation_cost=transport_cost, committed_cost=float(cost['total']),
+                                interest_cost=forecast_interest, tax_rate=tax_rate,
+                                starting_assets=own_strategy_assets, secondary_confidence=secondary_confidence,
+                                secondary_confidence_by_city=_saturated_secondary_confidences(
+                                    candidate, own, routes, forecast_markets, saturated_secondary_cities, ma_threshold),
+                            )
+                            responses = candidate.setdefault('response_profits', {})
+                            responses[label] = scenario['predicted_profit']
+                            candidate['response_profit'] = min(float(candidate['predicted_profit']), *responses.values())
+                            candidate['risk_profit'] = min(float(candidate['risk_profit']), candidate['response_profit'])
                 ma_index_target, qi_index_target, marketing_targets = saved_targets
                 finalist_candidates = verified_candidates
             else:
                 finalist_candidates = []
 
-            # Select by relative advantage across every evaluated plan. Profiles
-            # still generate different candidate grids and rival responses, but
-            # they cannot override the economic result after the search.
+            # Compare operating profit, realistic replies and bounded rival
+            # pressure across the evaluated price/investment portfolios.
             if late_disruptor:
                 # Keep the floor-lock plan in the search, but let an
                 # affordable alternative win when the floor cannot pay costs.
@@ -5039,36 +5470,8 @@ def _submit_bots(
                     finalist_candidates,
                 )
             else:
-                empirical_candidate = _select_empirical_super_candidate(
-                    finalist_candidates,
-                    profile,
-                    tactical_price_allowed=bool(
-                        late_game_low_price
-                        or saturated_low_price_indices
-                        or prior_surplus_ratio >= 0.50
-                        or all_super_field
-                        or market_pressure >= 0.60
-                    ),
-                    profit_target=profit_target,
-                    competitive_mode=competitive_mode,
-                    contest_market=True,
-                    expand_at_equal_profit=bool(expand_late) if finalist_candidates else False,
-                    rival_benchmark=(rival_profit(projected_rival, baseline_forecast)
-                                     if finalist_candidates and projected_rival is not None else None),
-                    race_for_first=race_for_first,
-                    peer_field=not human_present,
-                    sacrifice_allowed=bool(
-                        last_round
-                        and competitive_mode
-                        and next(
-                            (
-                                rival_id for rival_id in reversed(ranked_super_ids)
-                                if rival_id in competitive_super_ids
-                            ),
-                            None,
-                        ) == company_id
-                    ),
-                )
+                empirical_candidate = select_balanced_candidate(finalist_candidates,
+                    competition=competition_active if finalist_candidates else any(utilization.get(i,0.)>=1.-1e-9 for i in selected))
             if empirical_candidate is not None:
                 best_candidate = empirical_candidate
 
@@ -5190,6 +5593,15 @@ def _submit_bots(
                 hidden_cap=setting("research_probability_cap", .43),
                 hidden_multiplier=setting("research_hidden_threshold_multiplier", 4/3),
                 buffer=setting("research_buffer", 150_000), patent_factor=patent_factor, tax_rate=tax_rate,
+                future_material_spend=future_material_exposure(
+                    sold=chosen_sold, ending_stock=max(0., old_products + production - chosen_sold),
+                    unit_material_cost=(component_need * float(home_market['component_material'])
+                                        + float(home_market['product_material'])) * material_factor,
+                    remaining_rounds=total_rounds-official_round, market_growth=growth,
+                    component_stock=max(0., old_components - production * component_need),
+                    components_per_product=component_need,
+                    component_unit_cost=float(home_market['component_material']) * material_factor,
+                ),
             )
 
         # Replace only this Bot, and only after its complete candidate search

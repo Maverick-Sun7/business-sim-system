@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .defaults import DEFAULT_SETTINGS
 
 PROTOCOL = 2
-REMOTE_API_VERSION = 6
+REMOTE_API_VERSION = 7
 TABLES = ("settings", "companies", "employee_cohorts", "market_config", "rounds",
           "decisions", "city_decisions", "agents", "results", "city_results", "market_round_stats")
 _LOCK = threading.Lock()
@@ -417,6 +417,11 @@ def _job_table(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE super_bot_remote_jobs "
             "ADD COLUMN state_fingerprint TEXT NOT NULL DEFAULT ''"
+        )
+    if "checkpoint_version" not in columns:
+        conn.execute(
+            "ALTER TABLE super_bot_remote_jobs "
+            "ADD COLUMN checkpoint_version INTEGER NOT NULL DEFAULT 0"
         )
     conn.commit()
 

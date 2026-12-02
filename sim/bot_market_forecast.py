@@ -4,9 +4,10 @@ import math
 from typing import Any, Mapping, Sequence
 
 from .cpi import allocate_city_cpi, investment_average_prices
+from .bot_forecast_prepared import PreparedForecastCity
 
 
-FORECAST_API_VERSION = 2
+FORECAST_API_VERSION = 4
 
 
 def _integer_sales(city_sales: Mapping[str, float], available_units: int | float) -> dict[str, int]:
@@ -134,6 +135,8 @@ def forecast_market_sales(
     price_power: int,
     max_iterations: int = 25,
     average_tolerance: float = 0.005,
+    include_breakdown: bool = True,
+    _use_prepared: bool = True,
 ) -> dict[str, Any]:
     """Forecast settlement CPI, primary sales and secondary sales read-only.
 
@@ -169,6 +172,7 @@ def forecast_market_sales(
         states[company_id] = {
             "available": max(0.0, float(raw_player.get("available", 0.0))),
             "ma_index": max(0.0, float(raw_player.get("ma_index", 0.0))),
+            "ma_multiplier": float(raw_player.get("ma_multiplier", 1.0)),
             "qi_index": max(0.0, float(raw_player.get("qi_index", 0.0))),
             "cities": {
                 city: {
@@ -193,6 +197,7 @@ def forecast_market_sales(
             {
                 "company_id": company_id,
                 "ma_index": state["ma_index"],
+                "ma_multiplier": state["ma_multiplier"],
                 "qi_index": state["qi_index"],
                 "mi_investment": state["cities"][city]["marketing"],
                 "price": state["cities"][city]["price"],
@@ -202,6 +207,18 @@ def forecast_market_sales(
             if state["cities"][city]["agents"] > 0
         ]
         for city in city_order
+    }
+    prepared_cities = {
+        str(market['city']): PreparedForecastCity(
+            entries_by_city[str(market['city'])],
+            market_size=market_sizes[str(market['city'])],
+            max_price=float(market['max_price']),
+            ma_large_threshold=float(ma_large_threshold),
+            price_power=resolved_power,
+            market_average_price=base_averages[str(market['city'])],
+        )
+        for market in resolved_markets
+        if _use_prepared and float(market['max_price']) > 0.0
     }
 
     def resolve_averages(
@@ -217,14 +234,15 @@ def forecast_market_sales(
                 else float(sales[int(entry["company_id"])]["sold_units"][city])
                 for entry in entries
             ]
-            averages[city] = investment_average_prices(
+            averages[city] = (prepared_cities[city].averages(quantities, base_averages[city])
+                             if city in prepared_cities else investment_average_prices(
                 entries,
                 quantities,
                 fallback=base_averages[city],
                 market_size=market_sizes[city],
                 max_price=float(market["max_price"]),
                 ma_large_threshold=float(ma_large_threshold),
-            )
+            ))
         return averages
 
     player_averages = resolve_averages()
@@ -243,7 +261,8 @@ def forecast_market_sales(
         for market in resolved_markets:
             city = str(market["city"])
             entries = entries_by_city[city]
-            allocations = allocate_city_cpi(
+            allocations = (prepared_cities[city].allocate(averages[city])
+                           if city in prepared_cities else allocate_city_cpi(
                 entries,
                 market_size=market_sizes[city],
                 max_price=float(market["max_price"]),
@@ -251,7 +270,7 @@ def forecast_market_sales(
                 price_power=resolved_power,
                 average_price=averages[city],
                 market_average_price=base_averages[city],
-            )
+            ))
             for allocation in allocations:
                 company_id = int(allocation["company_id"])
                 visible = market_sizes[city] * float(allocation["total_cpi"]) / 100.0
@@ -326,6 +345,13 @@ def forecast_market_sales(
             break
         player_averages = next_averages
         calculated = calculate_once(player_averages)
+
+    # Rich explanatory dictionaries are not used by fixed-point iteration.
+    # Build them only for the final state; candidate workers can omit them.
+    if include_breakdown:
+        for city, prepared in prepared_cities.items():
+            for allocation in prepared.allocate(player_averages[city], details=True):
+                calculated[allocation['company_id']]['breakdown'][city] = allocation
 
     companies: dict[int, dict[str, Any]] = {}
     for company_id, data in calculated.items():

@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 
-CPI_API_VERSION = 6
+CPI_API_VERSION = 7
 GIFT_CPI = 0.01
 LAYER1_TOTAL_CPI = 5.0
 LAYER2_TOTAL_CPI = 10.0
@@ -152,6 +152,39 @@ def agent_mi_benefit(agent_count: int | float) -> float:
     return 1.0 + max(0.0, float(agent_count)) * 0.10
 
 
+def salary_ma_multiplier(
+    workers: float, engineers: float, worker_salary: float, engineer_salary: float,
+    average_worker_salary: float, average_engineer_salary: float, *, exponent: float = 1.0,
+) -> float:
+    """Trial rule: headcount-weighted wage ratios, separate from production's cap.
+
+    Exponent zero disables the rule exactly. The coefficient is configurable;
+    this is an experimental rule, not a recovered official salary coefficient.
+    """
+    values = tuple(float(x) for x in (workers, engineers, worker_salary,
+        engineer_salary, average_worker_salary, average_engineer_salary, exponent))
+    if not all(math.isfinite(x) for x in values):
+        raise ValueError("MA wage inputs must be finite")
+    w, e, sw, se, aw, ae, power = values
+    w, e = max(0.0, w), max(0.0, e)
+    if power < 0.0:
+        raise ValueError("MA salary exponent cannot be negative")
+    if power == 0.0 or w + e == 0.0:
+        return 1.0
+    wr = max(0.0, sw) / aw if aw > 0.0 else 1.0
+    er = max(0.0, se) / ae if ae > 0.0 else 1.0
+    return ((w * wr + e * er) / (w + e)) ** power
+
+
+def effective_ma_index(entry: dict[str, Any]) -> float:
+    """Keep the report index raw; apply the trial wage multiplier for CPI only."""
+    raw = max(0.0, float(entry.get("ma_index", 0.0)))
+    multiplier = float(entry.get("ma_multiplier", 1.0))
+    if not math.isfinite(multiplier) or multiplier < 0.0:
+        raise ValueError("Invalid MA multiplier")
+    return raw * multiplier
+
+
 def minimum_threshold(large_threshold: float) -> float:
     """Exact helper used by the supplied CPI generator: large / 5 / 100."""
     return large_threshold / 500.0 if large_threshold > 0 else 0.0
@@ -201,7 +234,7 @@ def investment_average_prices(
     ma_large = max(0.0, float(ma_large_threshold))
     mi_large = qi_large * max(0.0, float(market_size)) * 0.20 / 1.5 / 2.0
     pool_values = {
-        "ma": [max(0.0, float(entry.get("ma_index", 0.0))) for entry in entries],
+        "ma": [effective_ma_index(entry) for entry in entries],
         "qi": [max(0.0, float(entry.get("qi_index", 0.0))) for entry in entries],
         "mi": [
             max(0.0, float(entry.get("mi_investment", 0.0)))
@@ -286,6 +319,8 @@ class PreparedInvestmentAveragePrices:
             return max(0.0, float(entry.get("mi_investment", 0.0))) * agent_mi_benefit(
                 entry.get("agents", 0)
             )
+        if pool == "ma":
+            return effective_ma_index(entry)
         return max(0.0, float(entry.get(f"{pool}_index", 0.0)))
 
     def resolve(
@@ -705,7 +740,7 @@ def allocate_city_cpi_for_company(
     )
     ma_cpi = _allocate_index_cpi_for_target(
         minimum_threshold(ma_large), ma_large,
-        [float(entry["ma_index"]) for entry in entries], prices, resolved_averages["ma"],
+        [effective_ma_index(entry) for entry in entries], prices, resolved_averages["ma"],
         target_index, max_price,
     )
     effective_mi = [
@@ -988,7 +1023,8 @@ class PreparedCityCPI:
         qi_large = max(0.0, max_price / 50.0)
         mi_large = qi_large * market_size * 0.20 / 1.5 / 2.0
         self.qi = _PreparedIndexCPI([float(e["qi_index"]) for e in entries], qi_large, self.target)
-        self.ma = _PreparedIndexCPI([float(e["ma_index"]) for e in entries], max(0.0, float(ma_large_threshold)), self.target)
+        self.ma_multiplier = float(entries[self.target].get("ma_multiplier", 1.0))
+        self.ma = _PreparedIndexCPI([effective_ma_index(e) for e in entries], max(0.0, float(ma_large_threshold)), self.target)
         self.mi = _PreparedIndexCPI([
             float(e["mi_investment"]) * agent_mi_benefit(e.get("agents", 0)) for e in entries
         ], mi_large, self.target, unlimited_above_cap=True)
@@ -1045,7 +1081,7 @@ class PreparedCityCPI:
         ma_factors = self._factors(averages["ma"], price)
         mi_factors = self._factors(averages["mi"], price)
         qi_cpi = self.qi.evaluate(qi_index, qi_factors)
-        ma_cpi = self.ma.evaluate(ma_index, ma_factors)
+        ma_cpi = self.ma.evaluate(float(ma_index) * self.ma_multiplier, ma_factors)
         benefit = self.agent_benefit if agents is None else agent_mi_benefit(agents)
         mi_cpi = self.mi.evaluate(float(mi_investment) * benefit, mi_factors)
         price_cpi = 0.0
@@ -1110,7 +1146,7 @@ def allocate_city_cpi(
         prices, resolved_averages["qi"], max_price,
     )
     ma_results = allocate_index_cpi(
-        ma_min, ma_large, [float(e["ma_index"]) for e in entries],
+        ma_min, ma_large, [effective_ma_index(e) for e in entries],
         prices, resolved_averages["ma"], max_price,
     )
     agent_benefits = [agent_mi_benefit(e.get("agents", 0)) for e in entries]

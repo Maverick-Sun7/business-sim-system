@@ -6,7 +6,7 @@ import random
 import sqlite3
 from typing import Any
 
-from .cpi import allocate_city_cpi, investment_average_prices
+from .cpi import allocate_city_cpi, investment_average_prices, salary_ma_multiplier
 from .finance import build_finance_ledger
 from .db import (
     all_rows,
@@ -20,7 +20,7 @@ from .db import (
 )
 
 
-ENGINE_API_VERSION = 14
+ENGINE_API_VERSION = 16
 
 
 def market_size(market: sqlite3.Row | dict[str, Any], round_no: int, growth: float) -> float:
@@ -85,9 +85,16 @@ def effective_research_probability(
     return max(0.0, min(0.95, probability))
 
 
-def available_loan_limit(net_assets: float, threshold: float, minimum: float, maximum: float) -> float:
-    """Return this round's permitted new loan using the configured KDS range."""
+def available_loan_limit(net_assets: float, threshold: float, minimum: float, maximum: float,
+                         *, round_no: int = 2) -> float:
+    """Test/first round grants the home KDS ceiling; later rounds scale by assets.
+
+    ``maximum`` must come from ``loan_ceiling_for_round`` for this home/round.
+    The default retains the formula for callers without a round context.
+    """
     ceiling = max(0.0, float(maximum))
+    if int(round_no) <= 1:
+        return ceiling
     floor = min(ceiling, max(0.0, float(minimum)))
     if threshold <= 0:
         return ceiling
@@ -265,7 +272,7 @@ def preview_round_operations(conn: sqlite3.Connection, round_no: int) -> dict[in
         states = settle_round(preview, round_no, _operations_only=True)
         return {
             int(company_id): {key: state[key] for key in (
-                "available", "produced", "workers", "engineers", "ma_index", "qi_index", "city_decisions", "cash_pre_sales",
+                "available", "produced", "workers", "engineers", "ma_index", "ma_multiplier", "qi_index", "city_decisions", "cash_pre_sales",
             )}
             for company_id, state in states.items()
         }
@@ -318,6 +325,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
     loan_threshold = get_setting(conn, "loan_asset_threshold", 15_000_000.0)
     global_max_loan = get_setting(conn, "global_max_loan", 10_000_000.0)
     ma_large_threshold = get_setting(conn, "cpi_ma_large_threshold", 1_300.0)
+    ma_salary_exponent = get_setting(conn, "cpi_ma_salary_exponent", 1.0)
     price_power = get_setting(conn, "cpi_price_power", 8, int)
 
     decisions: dict[int, dict[str, Any]] = {}
@@ -479,7 +487,8 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         loan_base_net_assets = current_company_net_assets(conn, company)
         loan_ceiling = loan_ceiling_for_round(round_no, home, global_max_loan)
         loan_limit = available_loan_limit(
-            loan_base_net_assets, loan_threshold, float(home.get("min_loan", 0.0)), loan_ceiling
+            loan_base_net_assets, loan_threshold, float(home.get("min_loan", 0.0)), loan_ceiling,
+            round_no=round_no,
         )
         requested_loan_change = float(decision["loan_change"])
         if requested_loan_change >= 0:
@@ -696,7 +705,12 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             "agent_cost": total_agent_cost, "marketing_total": total_marketing, "management": management, "quality": quality,
             "research_requested": max(0.0, float(decision["research_investment"])),
             "research_balance_before": max(0.0, float(company.get("research_balance", 0.0))), "active_patents": active_patents,
-            "ma_index": ma_index, "qi_index": qi_index, "city_decisions": city_decisions,
+            "ma_index": ma_index,
+            "ma_multiplier": salary_ma_multiplier(
+                workers, engineers, decision["worker_salary"], decision["engineer_salary"],
+                average_worker_wage, average_engineer_wage, exponent=ma_salary_exponent,
+            ),
+            "qi_index": qi_index, "city_decisions": city_decisions,
             "city_sales": {str(m["city"]): 0.0 for m in markets}, "city_secondary": {str(m["city"]): 0.0 for m in markets},
             "city_cpi": {str(m["city"]): 0.0 for m in markets}, "city_cpi_units": {str(m["city"]): 0.0 for m in markets},
             "city_price_units": {str(m["city"]): 0.0 for m in markets},
@@ -716,6 +730,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             entries.append({
                 "company_id": company_id,
                 "ma_index": state["ma_index"],
+                "ma_multiplier": state["ma_multiplier"],
                 "qi_index": state["qi_index"],
                 "mi_investment": float(city_decision["marketing_investment"]),
                 "price": float(city_decision["price"]),

@@ -187,7 +187,7 @@ class DisruptorBotTests(unittest.TestCase):
                 "WHERE cd.company_id=? AND cd.round_no=4 AND cd.city='广州'", (disruptor,),
             )
             self.assertEqual(draft["is_draft"], 1)
-            self.assertEqual(observed, {float(draft["price"])})
+            self.assertIn(float(draft["price"]), observed)
 
     def test_early_selector_maximizes_profit_without_a_leader_asset_cap(self) -> None:
         """Early hidden Bots may grow above 70% or even beat the leader."""

@@ -40,33 +40,36 @@ from sim import genius as _genius_module
 # import one consistent version of the application.
 if (
     not hasattr(_db_module, "delete_city")
-    or getattr(_db_module, "DB_API_VERSION", 0) < 13
+    or getattr(_db_module, "DB_API_VERSION", 0) < 15
     or not hasattr(_engine_module, "current_company_net_assets")
     or not hasattr(_db_module, "rollback_latest_settled_round")
     or not hasattr(_db_module, "prepare_first_round_after_test")
-    or getattr(_cpi_module, "CPI_API_VERSION", 0) < 6
-    or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 14
-    or getattr(_bots_module, "BOT_API_VERSION", 0) < 44
-    or getattr(_ai_training_module, "AI_TRAINING_API_VERSION", 0) < 1
+    or getattr(_cpi_module, "CPI_API_VERSION", 0) < 7
+    or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 16
+    or getattr(_bots_module, "BOT_API_VERSION", 0) < 57
+    or getattr(_ai_training_module, "AI_TRAINING_API_VERSION", 0) < 2
 ):
     importlib.invalidate_caches()
+    importlib.reload(importlib.import_module("sim.defaults"))
     importlib.reload(_db_module)
     importlib.reload(_ai_training_module)
     importlib.reload(_cpi_module)
     importlib.reload(importlib.import_module("sim.finance"))
     importlib.reload(_engine_module)
+    importlib.reload(importlib.import_module("sim.ordinary_bots"))
+    importlib.reload(importlib.import_module("sim.bot_forecast_prepared"))
     importlib.reload(importlib.import_module("sim.bot_market_forecast"))
     importlib.reload(_bots_module)
     importlib.reload(importlib.import_module("sim.report_pdf"))
     importlib.reload(importlib.import_module("sim.local_launcher"))
 
-if getattr(_genius_module, "GENIUS_API_VERSION", 0) < 3:
+if getattr(_genius_module, "GENIUS_API_VERSION", 0) < 4:
     importlib.invalidate_caches()
     importlib.reload(_genius_module)
 
 from sim.bots import finalize_super_bot_decisions, submit_bot_decisions
 from sim import remote_worker as _remote_worker_module
-if getattr(_remote_worker_module, "REMOTE_API_VERSION", 0) < 6:
+if getattr(_remote_worker_module, "REMOTE_API_VERSION", 0) < 7:
     importlib.invalidate_caches()
     importlib.reload(_remote_worker_module)
 from sim.remote_worker import (
@@ -139,7 +142,7 @@ from sim.finance import asset_reconciliation, build_finance_ledger
 from sim.genius import has_genius_access, plan_genius_decision, set_genius_access, write_decision
 from sim.kds_pdf import build_public_kds_pdf
 from sim import local_launcher as _local_launcher_module
-if getattr(_local_launcher_module, "LAUNCHER_API_VERSION", 0) < 3:
+if getattr(_local_launcher_module, "LAUNCHER_API_VERSION", 0) < 4:
     importlib.invalidate_caches()
     importlib.reload(_local_launcher_module)
 from sim.local_launcher import build_local_worker_launcher_zip
@@ -147,6 +150,8 @@ from sim.local_launcher import build_local_worker_launcher_zip
 
 LOGGER = logging.getLogger(__name__)
 LOCAL_WORKER_URL_SETTING = "super_bot_local_worker_url"
+LOCAL_BOT_ONLY = _db_module.LOCAL_BOT_ONLY
+AI_COLLECTION_SECONDS = 2 if LOCAL_BOT_ONLY else 60
 
 
 def _deployment_secret(name: str) -> str:
@@ -207,6 +212,8 @@ def _remote_super_bot_submit(
 
 
 def _remote_super_bot_endpoints() -> list[str]:
+    if LOCAL_BOT_ONLY:
+        return []
     urls = os.environ.get("SUPER_BOT_REMOTE_URLS", "").strip()
     if not urls:
         try:
@@ -743,11 +750,11 @@ def _render_ai_training_tick() -> dict[str, Any]:
     return result
 
 
-@st.fragment(run_every=60.0)
+@st.fragment(run_every=float(AI_COLLECTION_SECONDS))
 def watch_ai_training_collection() -> None:
-    """Collect full submission state at most once per minute across sessions."""
+    """Collect full submission state once per configured interval across sessions."""
     with connect() as conn:
-        claimed = claim_ai_training_collection(conn, interval_seconds=60)
+        claimed = claim_ai_training_collection(conn, interval_seconds=AI_COLLECTION_SECONDS)
     if not claimed:
         return
     _render_ai_training_tick()
@@ -915,6 +922,7 @@ def render_login() -> None:
               <div class="login-brand"><span>ASIA</span> BUSINESS SIMULATION</div>
               <div class="login-welcome">WELCOME</div>
               <div class="login-subtitle">全新商业挑战 · 多城市经营决策系统</div>
+              <div class="login-subtitle">2026.12.02 · 盈利优先与动态竞价版</div>
               <div class="sim-visual" aria-hidden="true">
                 <div class="sim-board"></div>
                 <div class="sim-token one">¥</div>
@@ -1517,6 +1525,7 @@ def render_player_decision(company: sqlite3.Row) -> None:
             float(settings["loan_asset_threshold"]),
             float(home["min_loan"]),
             loan_ceiling,
+            round_no=round_no,
         )
         minimum_new_loan = float(home["min_loan"])
         genius_enabled = has_genius_access(conn, int(company["id"]))
@@ -1557,9 +1566,15 @@ def render_player_decision(company: sqlite3.Row) -> None:
         loan_min = -float(company["debt"])
         loan_max = max(0.0, loan_limit)
         with st.expander("💰 银行贷款", expanded=True):
+            loan_rule = (
+                f'测试轮和第一轮按主场 {company["home_city"]} 的 KDS 额度，最高 {money(loan_ceiling)}'
+                if round_no <= 1 else
+                f'计算净资产 {money(loan_base_net_assets)} ÷ 阈值 {money(settings["loan_asset_threshold"])} '
+                f'× 本轮封顶基数 {money(loan_ceiling)}'
+            )
             st.markdown(
-                f'<div class="section-note">计算净资产 {money(loan_base_net_assets)} ÷ 阈值 {money(settings["loan_asset_threshold"])} '
-                f'× 本轮封顶基数 {money(loan_ceiling)}；本轮可新增至多 {money(loan_limit)}，新增贷款最少 {money(minimum_new_loan)}。负数为还款。</div>',
+                f'<div class="section-note">{loan_rule}；本轮可新增至多 {money(loan_limit)}，'
+                f'新增贷款最少 {money(minimum_new_loan)}。负数为还款。</div>',
                 unsafe_allow_html=True,
             )
             loan_change = st.number_input(
@@ -2197,13 +2212,15 @@ def render_ai_training_overview() -> None:
         runtime = one(conn, "SELECT * FROM ai_training_runtime WHERE id=1")
         ranking = rank_rows(conn)
     round_banner(round_row)
-    metrics = st.columns(6)
-    metrics[0].metric("真人玩家", int(counts["players"] or 0) if counts else 0)
-    metrics[1].metric("普通 Bot", int(counts["bots"] or 0) if counts else 0)
-    metrics[2].metric("Super Bot", int(counts["super_bots"] or 0) if counts else 0)
-    metrics[3].metric("自曝 Bot", int(counts["disruptor_bots"] or 0) if counts else 0)
-    metrics[4].metric("赛前就绪", f"{setup['ready']}/{setup['total']}")
-    metrics[5].metric(
+    metrics = st.columns(5 if LOCAL_BOT_ONLY else 6)
+    if not LOCAL_BOT_ONLY:
+        metrics[0].metric("真人玩家", int(counts["players"] or 0) if counts else 0)
+        metrics = metrics[1:]
+    metrics[0].metric("普通 Bot", int(counts["bots"] or 0) if counts else 0)
+    metrics[1].metric("Super Bot", int(counts["super_bots"] or 0) if counts else 0)
+    metrics[2].metric("自曝 Bot", int(counts["disruptor_bots"] or 0) if counts else 0)
+    metrics[3].metric("赛前就绪", f"{setup['ready']}/{setup['total']}")
+    metrics[4].metric(
         "本轮提交",
         f"{submission['submitted']}/{submission['total']}" if submission else "—",
     )
@@ -2235,7 +2252,8 @@ def render_ai_training_overview() -> None:
 
 
 def render_ai_training_setup() -> None:
-    hero("AI 训练设置", "一次设置真人玩家、普通 Bot、Super Bot 与自曝 Bot；系统会按回合自动编排分析顺序。")
+    hero("AI 训练设置", "设置普通 Bot、Super Bot 和自曝 Bot 的数量，使用本机计算自动跑完。" if LOCAL_BOT_ONLY
+         else "一次设置真人玩家、普通 Bot、Super Bot 与自曝 Bot；系统会按回合自动编排分析顺序。")
     with connect() as conn:
         config = get_ai_training_config(conn)
         round_row = current_round(conn)
@@ -2245,12 +2263,14 @@ def render_ai_training_setup() -> None:
         auto_enabled = bool(get_setting(conn, "ai_training_auto_enabled", 1, int))
         transition_seconds = max(3, get_setting(conn, "ai_training_transition_seconds", 5, int))
     waiting = bool(round_row and int(round_row["round_no"]) == 1 and str(round_row["status"]) == "waiting")
-    current_cols = st.columns(5)
-    current_cols[0].metric("当前真人玩家", config["actual_player_count"])
-    current_cols[1].metric("当前普通 Bot", config["actual_bot_count"])
-    current_cols[2].metric("当前 Super Bot", config["actual_super_bot_count"])
-    current_cols[3].metric("当前自曝 Bot", config["actual_disruptor_bot_count"])
-    current_cols[4].metric("运行模式", "AI 训练" if config["enabled"] else "常规比赛")
+    current_cols = st.columns(4 if LOCAL_BOT_ONLY else 5)
+    if not LOCAL_BOT_ONLY:
+        current_cols[0].metric("当前真人玩家", config["actual_player_count"])
+        current_cols = current_cols[1:]
+    current_cols[0].metric("当前普通 Bot", config["actual_bot_count"])
+    current_cols[1].metric("当前 Super Bot", config["actual_super_bot_count"])
+    current_cols[2].metric("当前自曝 Bot", config["actual_disruptor_bot_count"])
+    current_cols[3].metric("运行模式", "本机" if LOCAL_BOT_ONLY else ("AI 训练" if config["enabled"] else "常规比赛"))
     if not waiting:
         st.info("比赛已经开始，阵容数量已锁定。需要改人数时，请先在“备份与重置”中重置比赛。")
     st.markdown(
@@ -2258,8 +2278,8 @@ def render_ai_training_setup() -> None:
         unsafe_allow_html=True,
     )
     with st.form("ai_training_setup_form"):
-        count_cols = st.columns(4)
-        player_count = count_cols[0].number_input(
+        count_cols = st.columns(3 if LOCAL_BOT_ONLY else 4)
+        player_count = 0 if LOCAL_BOT_ONLY else count_cols[0].number_input(
             "真人玩家数量",
             min_value=0,
             max_value=40,
@@ -2267,27 +2287,29 @@ def render_ai_training_setup() -> None:
             step=1,
             disabled=not waiting,
         )
-        bot_count = count_cols[1].number_input(
+        if not LOCAL_BOT_ONLY:
+            count_cols = count_cols[1:]
+        bot_count = count_cols[0].number_input(
             "普通 Bot 数量",
             min_value=0,
-            max_value=60,
-            value=int(config["bot_count"]),
+            max_value=100,
+            value=(int(config["bot_count"]) or 6) if LOCAL_BOT_ONLY and not config["enabled"] else int(config["bot_count"]),
             step=1,
             disabled=not waiting,
             help="建议 8–10 支普通 Bot。前 12 支使用不同的基础打法；超过 12 支会重复使用打法，但投入、定价和市场选择仍会变化。",
         )
-        super_bot_count = count_cols[2].number_input(
+        super_bot_count = count_cols[1].number_input(
             "Super Bot 数量",
             min_value=0,
-            max_value=20,
-            value=int(config["super_bot_count"]),
+            max_value=100,
+            value=(int(config["super_bot_count"]) or 2) if LOCAL_BOT_ONLY and not config["enabled"] else int(config["super_bot_count"]),
             step=1,
             disabled=not waiting,
         )
-        disruptor_bot_count = count_cols[3].number_input(
+        disruptor_bot_count = count_cols[2].number_input(
             "自曝 Bot 数量",
             min_value=0,
-            max_value=20,
+            max_value=100,
             value=int(config["disruptor_bot_count"]),
             step=1,
             disabled=not waiting,
@@ -2306,7 +2328,7 @@ def render_ai_training_setup() -> None:
         option_cols = st.columns(2)
         selected_test_round = option_cols[0].checkbox("先进行 -1 测试轮", value=use_test_round)
         selected_auto = option_cols[1].checkbox("阵容就绪后自动开始并轮转", value=auto_enabled)
-        player_password = st.text_input(
+        player_password = "" if LOCAL_BOT_ONLY else st.text_input(
             "训练玩家统一初始密码",
             value="1234",
             type="password",
@@ -2327,7 +2349,7 @@ def render_ai_training_setup() -> None:
         if not confirm_replace:
             st.error("请先勾选阵容替换确认。")
         elif int(player_count) + int(bot_count) + int(super_bot_count) + int(disruptor_bot_count) < 1:
-            st.error("至少需要一支真人玩家、普通 Bot、Super Bot 或自曝 Bot 队伍。")
+            st.error("至少需要一支 Bot 队伍。" if LOCAL_BOT_ONLY else "至少需要一支真人玩家、普通 Bot、Super Bot 或自曝 Bot 队伍。")
         else:
             try:
                 with connect() as conn:
@@ -2354,7 +2376,7 @@ def render_ai_training_setup() -> None:
                 st.rerun()
             except ValueError as exc:
                 st.error(str(exc))
-    if waiting and config["enabled"]:
+    if waiting and config["enabled"] and not LOCAL_BOT_ONLY:
         st.divider()
         if st.button("切回常规比赛模式（保留当前阵容）", use_container_width=True):
             with connect() as conn:
@@ -2367,6 +2389,7 @@ def render_ai_training_setup() -> None:
             flash("success", "已切回常规比赛模式，当前阵容和 KDS 保留。")
             st.rerun()
     st.caption(
+        "保留任意一个本地控制台标签页打开，Bot 提交后会自动进入分析和结算。" if LOCAL_BOT_ONLY else
         "说明：系统每 60 秒汇总一次提交状态；进入核算后用轻量心跳连续完成 Super Bot 分析、"
         "一致性核对和结果发布。任意一名 AI 玩家或 AI 管理员保持页面打开即可，无需管理员刷新。"
     )
@@ -2712,13 +2735,16 @@ def render_admin_decisions() -> None:
         loan_base_net_assets = current_company_net_assets(conn, company)
     loan_ceiling = loan_ceiling_for_round(round_no, home, float(settings["global_max_loan"]))
     loan_limit = available_loan_limit(
-        loan_base_net_assets, float(settings["loan_asset_threshold"]), float(home["min_loan"]), loan_ceiling
+        loan_base_net_assets, float(settings["loan_asset_threshold"]), float(home["min_loan"]), loan_ceiling,
+        round_no=round_no,
     )
     with st.form(f"admin_decision_{round_no}_{company['id']}"):
         with st.expander("💰 银行贷款", expanded=True):
             st.caption(
                 f"计算净资产 {money(loan_base_net_assets)}；本轮最高新增 {money(loan_limit)}；"
-                f"新增贷款最少 {money(home['min_loan'])}；本轮公式封顶基数 {money(loan_ceiling)}。"
+                f"新增贷款最少 {money(home['min_loan'])}；"
+                + (f"测试轮和第一轮使用主场 {company['home_city']} 的 KDS 额度 {money(loan_ceiling)}。"
+                   if round_no <= 1 else f"本轮公式封顶基数 {money(loan_ceiling)}。")
             )
             loan_change = st.number_input("贷款变化", min_value=-float(company["debt"]), max_value=max(0.0, loan_limit), value=min(max(float(decision["loan_change"]), -float(company["debt"])), max(0.0, loan_limit)), step=10_000.0, disabled=not editable)
         with st.expander("👥 人力资源", expanded=True):
@@ -2794,7 +2820,7 @@ def render_kds_library(presets: list[sqlite3.Row], competition_started: bool) ->
         if st.button("套用所选 KDS", key="kds_preset_apply", type="primary", disabled=competition_started):
             try:
                 with connect() as conn:
-                    apply_kds_preset(conn, name)
+                    apply_kds_preset(conn, name, rebuild_bot_roster=LOCAL_BOT_ONLY)
             except ValueError as exc:
                 st.error(str(exc))
             else:
@@ -2853,7 +2879,7 @@ def render_admin_kds() -> None:
         file_name="Public_KDS.pdf", mime="application/pdf", use_container_width=True,
         key="admin_public_kds_pdf",
     )
-    st.caption("与玩家 KDS 页下载内容相同，采用当前已保存的公开参数。")
+    st.caption("下载版采用当前已保存的公开参数。" if LOCAL_BOT_ONLY else "与玩家 KDS 页下载内容相同，采用当前已保存的公开参数。")
     competition_started = bool(started_row and int(started_row["n"]) > 0)
     render_kds_library(presets, competition_started)
     # A changed snapshot gets new widget keys, so other open admin sessions also
@@ -2874,6 +2900,7 @@ def render_admin_kds() -> None:
             st.session_state.pop("admin_kds_unlocked", None)
             st.rerun()
         note_col.info("KDS 当前已临时解锁；退出登录或点击“重新锁定”后恢复锁定。")
+    st.caption("MA 工资修正为试运行规则：1 表示按实际在岗人数加权的工资/主场岗位均薪修正，0 关闭；报表原始指数不变。该系数尚未校准为官方公式。")
     with st.form("global_kds"):
         values: dict[str, Any] = {}
         items = [key for key in GLOBAL_SETTING_LABELS if key in settings]
@@ -2881,7 +2908,10 @@ def render_admin_kds() -> None:
             cols = st.columns(3)
             for offset, key in enumerate(items[start:start + 3]):
                 default = settings[key]
-                if isinstance(default, int):
+                if key == "cpi_ma_salary_exponent":
+                    values[key] = cols[offset].number_input(GLOBAL_SETTING_LABELS[key], min_value=0.0, max_value=4.0,
+                        value=min(4.0, max(0.0, float(default))), step=0.1, key=f"setting_{revision}_{key}", disabled=not unlocked)
+                elif isinstance(default, int):
                     values[key] = cols[offset].number_input(GLOBAL_SETTING_LABELS[key], value=int(default), step=1, key=f"setting_{revision}_{key}", disabled=not unlocked)
                 else:
                     values[key] = cols[offset].number_input(GLOBAL_SETTING_LABELS[key], value=float(default), step=0.01 if abs(float(default)) < 2 else 100.0, format="%.4f" if abs(float(default)) < 2 else "%.2f", key=f"setting_{revision}_{key}", disabled=not unlocked)
@@ -3026,15 +3056,8 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
         st.divider()
     else:
         hero("回合控制", "设置比赛总轮数、控制计时与结算；必要时可随时中断并从第一轮重开。")
-    remote_config_error = ""
-    try:
-        compute_endpoints = _remote_super_bot_endpoints()
-    except ValueError as exc:
-        compute_endpoints = []
-        remote_config_error = str(exc)
     with connect() as conn:
         round_row = current_round(conn)
-        saved_local_worker_url = str(get_setting(conn, LOCAL_WORKER_URL_SETTING, "", str)).strip()
         total_rounds = max(1, get_setting(conn, "total_rounds", 5, int))
         default_minutes = max(1, get_setting(conn, "round_duration_minutes", 30, int))
         default_test_round = bool(get_setting(conn, "test_round_enabled", 0, int))
@@ -3067,6 +3090,22 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
             round_row and remote_pending(conn, int(round_row["round_no"]))
         )
     round_banner(round_row)
+    if LOCAL_BOT_ONLY:
+        st.info("计算方式：本机 CPU 直算，无需联网或连接计算线路。")
+    else:
+        _render_compute_lines()
+    _render_round_controls(round_row, total_rounds, default_minutes, default_test_round, companies_for_bonus,
+                           setup, submission, decisions, regular_status, super_status, history, remote_job_pending)
+
+
+def _render_compute_lines() -> None:
+    remote_config_error = ""
+    try:
+        compute_endpoints = _remote_super_bot_endpoints()
+    except ValueError as exc:
+        compute_endpoints = []
+        remote_config_error = str(exc)
+    saved_local_worker_url = _saved_local_worker_url()
     st.markdown("#### 本地算力")
     st.caption(
         "下载并双击 Mac 启动器后，地址会自动复制到剪贴板。粘贴到下方并连接，"
@@ -3140,6 +3179,10 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
                 label = "优先" if status["line"] == 1 else "备用"
                 message = f"第 {status['line']} 线路（{label}）：{status['message']} · {status['seconds']:.2f} 秒"
                 (st.success if status["ok"] else st.warning)(message)
+
+
+def _render_round_controls(round_row, total_rounds, default_minutes, default_test_round, companies_for_bonus,
+                           setup, submission, decisions, regular_status, super_status, history, remote_job_pending) -> None:
     current_round_no = int(round_row["round_no"]) if round_row else 1
     settings_cols = st.columns([2, 1, 2])
     selected_total_rounds = settings_cols[0].number_input(
@@ -3184,7 +3227,7 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
         if super_total:
             st.markdown("#### 超级 Bot 决策")
             st.caption(
-                f"真人玩家与普通 Bot：{regular_submitted}/{regular_total} · "
+                f"{'普通 Bot' if LOCAL_BOT_ONLY else '真人玩家与普通 Bot'}：{regular_submitted}/{regular_total} · "
                 f"Super Bot 草稿：{super_drafts}/{super_total} · 正式提交：{super_submitted}/{super_total}。"
                 "先分析并保存草稿；你可在“决策管理”修改数字，最后再统一提交。"
             )
@@ -3465,10 +3508,17 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
         st.caption("暂无已结算回合可回退。")
     st.divider()
     st.subheader("中断并重开比赛")
-    st.markdown('<div class="danger">重开会清空所有回合、提交、结算报表、员工和 Agent，并让所有玩家重新选择主场与公司名称；玩家账号和 KDS 保留。</div>', unsafe_allow_html=True)
+    restart_notice = (
+        "重开会清空所有回合、提交、结算报表和员工，并暂停自动轮转。Bot 阵容和 KDS 保留。"
+        if LOCAL_BOT_ONLY else
+        "重开会清空所有回合、提交、结算报表、员工和 Agent，并让所有玩家重新选择主场与公司名称；玩家账号和 KDS 保留。"
+    )
+    st.markdown(f'<div class="danger">{restart_notice}</div>', unsafe_allow_html=True)
     restart_confirm = st.text_input("输入 RESTART 确认从第一轮重开", key="round_restart_confirm")
     if st.button("中断当前比赛并重开", disabled=restart_confirm != "RESTART", key="round_restart_button"):
         with connect() as conn:
+            if LOCAL_BOT_ONLY:
+                set_setting(conn, "ai_training_auto_enabled", 0)
             reset_competition(conn)
         st.session_state.pop("admin_kds_unlocked", None)
         flash("success", "比赛已中断并重开，现在回到第一轮赛前设置。")
@@ -3476,9 +3526,25 @@ def render_admin_rounds(ai_mode: bool = False) -> None:
 
 
 def render_backup_reset() -> None:
-    hero("备份与重置", "SQLite 数据在部分云平台重启后可能丢失；建议每轮结算后下载备份。")
+    hero("备份与重置", "本地存档会在关闭应用后保留。" if LOCAL_BOT_ONLY else "SQLite 数据在部分云平台重启后可能丢失；建议每轮结算后下载备份。")
     backup = database_bytes()
     st.download_button("下载完整数据库备份", backup, file_name=f"business_sim_{datetime.now().strftime('%Y%m%d_%H%M')}.db", mime="application/x-sqlite3", disabled=not bool(backup))
+    if not LOCAL_BOT_ONLY:
+        _render_database_restore()
+    st.divider()
+    st.subheader("重置整场比赛")
+    st.markdown('<div class="danger">这会清除全部回合、决策、报表、员工和 Agent 数据，但保留队伍账号与 KDS。</div>', unsafe_allow_html=True)
+    confirm = st.text_input("输入 RESET 确认")
+    if st.button("重置比赛", type="primary", disabled=confirm != "RESET"):
+        with connect() as conn:
+            if LOCAL_BOT_ONLY:
+                set_setting(conn, "ai_training_auto_enabled", 0)
+            reset_competition(conn)
+        flash("success", "比赛已重置。")
+        st.rerun()
+
+
+def _render_database_restore() -> None:
     st.subheader("恢复备份")
     uploaded = st.file_uploader("上传本系统导出的 .db 文件", type=["db", "sqlite", "sqlite3"])
     restore_confirm = st.text_input("输入 RESTORE 确认覆盖当前数据")
@@ -3491,19 +3557,31 @@ def render_backup_reset() -> None:
         except Exception:
             LOGGER.exception("Database restore failed")
             st.error("恢复失败，请确认备份文件来自本系统；详细原因仅记录在后台日志。")
-    st.divider()
-    st.subheader("重置整场比赛")
-    st.markdown('<div class="danger">这会清除全部回合、决策、报表、员工和 Agent 数据，但保留队伍账号与 KDS。</div>', unsafe_allow_html=True)
-    confirm = st.text_input("输入 RESET 确认")
-    if st.button("重置比赛", type="primary", disabled=confirm != "RESET"):
-        with connect() as conn:
-            reset_competition(conn)
-        flash("success", "比赛已重置。")
-        st.rerun()
-
-
 def main() -> None:
     show_flash()
+    if LOCAL_BOT_ONLY:
+        with connect() as conn:
+            if one(conn, "SELECT 1 FROM companies WHERE is_bot=0 LIMIT 1"):
+                st.error("此存档包含真人队伍，本地 Bot 版不会使用它。请使用本地版独立存档。")
+                return
+        pages = {
+            "AI 总览": render_ai_training_overview,
+            "KDS 设置": render_admin_kds,
+            "AI 训练设置": render_ai_training_setup,
+            "自动回合": lambda: render_admin_rounds(ai_mode=True),
+            "决策管理": render_admin_decisions,
+            "赛后报表": lambda: render_reports(None, admin=True),
+            "财富曲线": lambda: render_wealth(None, admin=True),
+            "备份与重置": render_backup_reset,
+        }
+        with st.sidebar:
+            st.markdown("## ABS · Bot 本地版")
+            st.caption("2026.12.02 盈利优先与动态竞价版 · 首轮贷款修正版 · 本机多核运算")
+            page = st.radio("导航", list(pages), label_visibility="collapsed", key="local_navigation")
+        pages[page]()
+        if not _running_under_app_test():
+            watch_ai_training_automation()
+        return
     auth = st.session_state.get("auth")
     if not auth:
         render_login()

@@ -7,7 +7,7 @@ import shlex
 import zipfile
 
 
-LAUNCHER_API_VERSION = 3
+LAUNCHER_API_VERSION = 4
 _HEALTH_CHECK = '''import json
 import sys
 from sim.remote_worker import PROTOCOL, calculation_revision
@@ -41,6 +41,11 @@ _WORKER_FILES = (
     "scf_worker.py",
     "sim/__init__.py",
     "sim/ai_training.py",
+    "sim/bot_balanced_strategy.py",
+    "sim/bot_decision_coach.py",
+    "sim/bot_forecast_prepared.py",
+    "sim/bot_mi_strategy.py",
+    "sim/ordinary_bots.py",
     "sim/bot_joint_pricing.py",
     "sim/bot_market_forecast.py",
     "sim/bots.py",

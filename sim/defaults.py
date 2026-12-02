@@ -37,6 +37,7 @@ DEFAULT_SETTINGS: dict[str, float | int | str] = {
     "final_results_release_round": 0,
     "qi_safe_multiplier": 1.10,
     "cpi_ma_large_threshold": 1_300,
+    "cpi_ma_salary_exponent": 1.0,
     "cpi_price_power": 8,
     "cpi_algorithm_version": "cpi-generator-admin-v1",
 }
@@ -90,10 +91,11 @@ GLOBAL_SETTING_LABELS = {
     "patent_factor": "每项专利材料成本倍率",
     "market_growth": "每轮市场增长倍率",
     "tax_rate": "所得税率",
-    "loan_asset_threshold": "贷款净资产阈值",
+    "loan_asset_threshold": "贷款净资产阈值（第二轮起）",
     "global_max_loan": "第二轮起全局最高贷款",
     "qi_safe_multiplier": "QI 安全倍率",
     "cpi_ma_large_threshold": "MA 大量 CPI 门槛",
+    "cpi_ma_salary_exponent": "MA 工资修正强度（试运行；0关闭，1按工资比例）",
     "cpi_price_power": "价格差幂次",
 }
 
@@ -101,7 +103,7 @@ GLOBAL_SETTING_LABELS = {
 MARKET_COLUMNS = {
     "city": "城市",
     "home_enabled": "可选主场",
-    "max_loan": "第一轮最高贷款",
+    "max_loan": "测试轮与第一轮最高贷款",
     "min_loan": "最低贷款",
     "interest_rate": "利率",
     "worker_initial_salary": "工人初始月薪",

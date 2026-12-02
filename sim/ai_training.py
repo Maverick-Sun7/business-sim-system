@@ -27,7 +27,7 @@ from .db import (
 
 AI_MODE = "ai_training"
 MANUAL_MODE = "manual"
-AI_TRAINING_API_VERSION = 1
+AI_TRAINING_API_VERSION = 2
 
 ACTION_NONE = "none"
 ACTION_WAIT = "wait"
@@ -332,7 +332,7 @@ def configure_ai_training_roster(
         )
 
     ranked_homes = ranked_bot_home_cities(conn) or homes
-    strong_pool_size = max(1, math.ceil(len(ranked_homes) / 3)) if ranked_homes else 0
+    strong_pool_size = len(ranked_homes)
     for index in range(1, super_bots + 1):
         home = ranked_homes[(index - 1) % strong_pool_size]
         cursor = conn.execute(
