@@ -37,7 +37,8 @@ DEFAULT_SETTINGS: dict[str, float | int | str] = {
     "test_round_enabled": 0,
     "final_results_release_round": 0,
     "qi_safe_multiplier": 1.10,
-    "cpi_ma_large_threshold": 1_300,
+    "cpi_ma_large_threshold": 820.0,
+    "cpi_ma_threshold_auto": 1,
     "cpi_ma_salary_exponent": 1.0,
     "cpi_price_power": 8,
     "cpi_algorithm_version": "cpi-generator-admin-v1",
@@ -97,6 +98,7 @@ GLOBAL_SETTING_LABELS = {
     "global_max_loan": "第二轮起全局最高贷款",
     "qi_safe_multiplier": "QI 安全倍率",
     "cpi_ma_large_threshold": "MA 大量 CPI 门槛",
+    "cpi_ma_threshold_auto": "MA 门槛随城市 avg 工资自动调整",
     "cpi_ma_salary_exponent": "MA 工资修正强度（试运行；0关闭，1按工资比例）",
     "cpi_price_power": "价格差幂次",
 }

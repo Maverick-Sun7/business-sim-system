@@ -8,6 +8,7 @@ from typing import Any
 
 from .cpi import allocate_city_cpi, investment_average_prices, salary_ma_multiplier
 from .finance import build_finance_ledger
+from .market_allocation import redistribute_secondary_sales
 from .fluctuations import factor, markets_for_round, prepare_round, event_report
 from .db import (
     all_rows,
@@ -18,10 +19,45 @@ from .db import (
     now_iso,
     one,
     remove_employees,
+    salary_ma_large_threshold,
 )
 
 
-ENGINE_API_VERSION = 17
+ENGINE_API_VERSION = 19
+
+
+def ma_threshold_for_round(conn, round_no, *, worker_averages=None,
+                           engineer_averages=None, actual=False) -> float:
+    """Actual current AVG wages at settlement; latest known AVG when planning."""
+    if not get_setting(conn, "cpi_ma_threshold_auto", 0, int):
+        return float(get_setting(conn, "cpi_ma_large_threshold", 1300.0))
+    markets = all_rows(conn, "SELECT * FROM market_config ORDER BY city")
+    wave = factor(conn, "salary", round_no, actual=actual)
+    averages = [{row["city"]: float(row[f"{role}_initial_salary"]) * wave for row in markets}
+                for role in ("worker", "engineer")]
+    if worker_averages is not None and engineer_averages is not None:
+        averages[0].update(worker_averages)
+        averages[1].update(engineer_averages)
+    else:
+        # A planner cannot know unsubmitted salaries. Retain the most recent
+        # reported city AVG, adding only salary waves since that report.
+        seen = set()
+        for result in all_rows(conn,
+                "SELECT c.home_city,r.round_no,r.report_json FROM results r "
+                "JOIN companies c ON c.id=r.company_id "
+                "WHERE r.round_no>=1 AND r.round_no<? ORDER BY r.round_no DESC,r.company_id",
+                (round_no,)):
+            city = result["home_city"]
+            if city in seen or city not in averages[0]:
+                continue
+            hr = json.loads(result["report_json"]).get("human_resources", {})
+            if not all(f"average_{role}_salary" in hr for role in ("worker", "engineer")):
+                continue
+            seen.add(city)
+            ratio = wave / factor(conn, "salary", int(result["round_no"]), actual=actual)
+            for index, role in enumerate(("worker", "engineer")):
+                averages[index][city] = float(hr[f"average_{role}_salary"]) * ratio
+    return salary_ma_large_threshold(markets, *averages)
 
 
 def market_size(market: sqlite3.Row | dict[str, Any], round_no: int, growth: float) -> float:
@@ -273,7 +309,7 @@ def preview_round_operations(conn: sqlite3.Connection, round_no: int) -> dict[in
         states = settle_round(preview, round_no, _operations_only=True)
         return {
             int(company_id): {key: state[key] for key in (
-                "available", "produced", "workers", "engineers", "ma_index", "ma_multiplier", "qi_index", "city_decisions", "cash_pre_sales",
+                "available", "produced", "workers", "engineers", "ma_index", "ma_multiplier", "qi_index", "city_decisions", "cash_pre_sales", "ma_large_threshold",
             )}
             for company_id, state in states.items()
         }
@@ -331,7 +367,6 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
     tax_rate = get_setting(conn, "tax_rate", 0.20)
     loan_threshold = get_setting(conn, "loan_asset_threshold", 15_000_000.0)
     global_max_loan = get_setting(conn, "global_max_loan", 10_000_000.0)
-    ma_large_threshold = get_setting(conn, "cpi_ma_large_threshold", 1_300.0)
     ma_salary_exponent = get_setting(conn, "cpi_ma_salary_exponent", 1.0)
     price_power = get_setting(conn, "cpi_price_power", 8, int)
 
@@ -390,6 +425,10 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         city: weighted_salary_average(rows, engineer_salary_fallbacks[city]) * salary_wave
         for city, rows in engineer_average_rows.items()
     }
+    ma_large_threshold = ma_threshold_for_round(
+        conn, round_no, worker_averages=average_worker_wages,
+        engineer_averages=average_engineer_wages, actual=not _operations_only,
+    )
     market_base_averages = {
         str(market["city"]): reference_market_average(conn, str(market["city"]), round_no, float(market["initial_avg_price"]))
         for market in markets
@@ -716,6 +755,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             "research_requested": max(0.0, float(decision["research_investment"])),
             "research_balance_before": max(0.0, float(company.get("research_balance", 0.0))), "active_patents": active_patents,
             "ma_index": ma_index,
+            "ma_large_threshold": ma_large_threshold,
             "ma_multiplier": salary_ma_multiplier(
                 workers, engineers, decision["worker_salary"], decision["engineer_salary"],
                 average_worker_wage, average_engineer_wage, exponent=ma_salary_exponent,
@@ -795,44 +835,21 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
         # Secondary allocation is only the visible CPI capacity left unused by
         # stock-constrained players. It can never create sales for zero-CPI
         # players, and the redistributed units do not change the reported CPI.
-        secondary_pools: dict[str, dict[str, float]] = {}
-        for market in markets:
-            city = str(market["city"])
-            secondary_pools[city] = {"price": 0.0, "investment": 0.0}
-            for state in states.values():
-                total_capacity = float(state["city_cpi_units"][city])
-                used_ratio = min(1.0, float(state["city_sales"][city]) / total_capacity) if total_capacity > 0 else 0.0
-                secondary_pools[city]["price"] += float(state["city_price_units"][city]) * (1.0 - used_ratio)
-                secondary_pools[city]["investment"] += float(state["city_investment_units"][city]) * (1.0 - used_ratio)
-        for _ in range(max(1, len(states) + len(markets))):
-            remaining = {
-                company_id: max(0.0, state["available"] - sum(state["city_sales"].values()))
-                for company_id, state in states.items()
-            }
-            moved = 0.0
-            for market_row in markets:
-                city = str(market_row["city"])
-                for category, capacity_key in (("price", "city_price_units"), ("investment", "city_investment_units")):
-                    pool = secondary_pools[city][category]
-                    candidates = [
-                        (company_id, float(state[capacity_key][city]))
-                        for company_id, state in states.items()
-                        if remaining[company_id] > 1e-9 and float(state[capacity_key][city]) > 1e-9
-                    ]
-                    if pool <= 1e-9 or not candidates:
-                        continue
-                    score_sum = sum(score for _, score in candidates)
-                    category_moved = 0.0
-                    for company_id, score in candidates:
-                        addition = min(remaining[company_id], pool * score / score_sum)
-                        states[company_id]["city_sales"][city] += addition
-                        states[company_id]["city_secondary"][city] += addition
-                        remaining[company_id] -= addition
-                        category_moved += addition
-                    secondary_pools[city][category] = max(0.0, pool - category_moved)
-                    moved += category_moved
-            if moved <= 1e-9:
-                break
+        city_order = [str(m["city"]) for m in markets]
+        sales, secondary = redistribute_secondary_sales(
+            company_available={cid: state["available"] for cid, state in states.items()},
+            city_primary_sales={cid: state["city_sales"] for cid, state in states.items()},
+            city_category_capacities={cid: {city: {
+                "price": state["city_price_units"][city],
+                "investment": state["city_investment_units"][city],
+            } for city in city_order} for cid, state in states.items()},
+            city_order=city_order,
+            market_sizes={str(m["city"]): market_size(dict(m), round_no, growth) for m in markets},
+        )
+        for cid, state in states.items():
+            state["city_sales"] = sales[cid]
+            state["city_secondary"] = {city: sum(secondary[cid][city].values()) for city in city_order}
+            state["city_cross_secondary"] = {city: secondary[cid][city]["cross_price"] for city in city_order}
 
         for state in states.values():
             state["city_sales_units"] = allocate_integer_sales(state["city_sales"], state["available"])
@@ -945,7 +962,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
             allocated_before_secondary = state["city_cpi_units"][city]
             secondary_units = float(state["city_secondary"][city])
             breakdown = dict(allocation) if allocation else {}
-            breakdown.update({"market_size": size, "cpi_units": allocated_before_secondary, "secondary_units": secondary_units, "agents": int(city_decision["agents_after"])})
+            breakdown.update({"market_size": size, "cpi_units": allocated_before_secondary, "secondary_units": secondary_units, "cross_price_secondary_units": state["city_cross_secondary"][city], "agents": int(city_decision["agents_after"])})
             if int(city_decision["agents_after"]) > 0:
                 conn.execute(
                     "INSERT INTO city_results(company_id,round_no,city,cpi,cpi_units,sold,revenue,price,marketing,market_share,breakdown_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -959,7 +976,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
                 "agent_change_cost": float(city_decision.get("agent_change_cost", 0.0)),
                 "marketing": float(city_decision["marketing_investment"]),
                 "price": float(city_decision["price"]), "cpi": float(state["city_cpi"][city]), "cpi_units": allocated_before_secondary,
-                "secondary_units": secondary_units, "sold": units, "market_share": share, "market_size": size, "transport": transport_total,
+                "secondary_units": secondary_units, "cross_price_secondary_units": state["city_cross_secondary"][city], "sold": units, "market_share": share, "market_size": size, "transport": transport_total,
                 "report_requested": bool(city_decision["report_requested"]), "report_purchased": False, "breakdown": public_allocation,
             })
 
@@ -1071,7 +1088,7 @@ def settle_round(conn: sqlite3.Connection, round_no: int, *, _operations_only: b
                 "effective_from_round": round_no + 1 if research_success else None,
             },
             "sales": city_report_rows,
-            "cpi_algorithm": {"version": get_setting(conn, "cpi_algorithm_version", "cpi-generator-admin-v1", str), "description": "赠品 + 第一层 + 第二层 + 福利1/2；价格差按设定幂次分配 40 CPI；各城市独立计算。", "price_power": price_power, "player_average_price_formula": "each investment pool: sum(eligible player price * sold) / sum(eligible player sold); eligible investment >= 50% of that pool's large threshold"},
+            "cpi_algorithm": {"version": get_setting(conn, "cpi_algorithm_version", "cpi-generator-admin-v1", str), "description": "赠品 + 第一层 + 第二层 + 福利1/2；价格差按设定幂次分配 40 CPI；各城市独立计算。", "price_power": price_power, "engine_api_version": ENGINE_API_VERSION, "secondary_allocation_version": 2, "unsaturated_price_transfer_cap": 0.20, "investment_sales_cap": 0.80, "player_average_price_formula": "each investment pool: sum(eligible player price * sold) / sum(eligible player sold); eligible investment >= 50% of that pool's large threshold"},
         }
         # Reconcile actual paid cash independently of accrued costs. Interest
         # and unpaid severance increase debt, never cash spending. Fail inside

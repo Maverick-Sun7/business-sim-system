@@ -40,13 +40,13 @@ from sim import genius as _genius_module
 # import one consistent version of the application.
 if (
     not hasattr(_db_module, "delete_city")
-    or getattr(_db_module, "DB_API_VERSION", 0) < 16
+    or getattr(_db_module, "DB_API_VERSION", 0) < 17
     or not hasattr(_engine_module, "current_company_net_assets")
     or not hasattr(_db_module, "rollback_latest_settled_round")
     or not hasattr(_db_module, "prepare_first_round_after_test")
     or getattr(_cpi_module, "CPI_API_VERSION", 0) < 7
-    or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 17
-    or getattr(_bots_module, "BOT_API_VERSION", 0) < 59
+    or getattr(_engine_module, "ENGINE_API_VERSION", 0) < 19
+    or getattr(_bots_module, "BOT_API_VERSION", 0) < 62
     or getattr(_ai_training_module, "AI_TRAINING_API_VERSION", 0) < 2
 ):
     importlib.invalidate_caches()
@@ -56,10 +56,12 @@ if (
     importlib.reload(_ai_training_module)
     importlib.reload(_cpi_module)
     importlib.reload(importlib.import_module("sim.finance"))
+    importlib.reload(importlib.import_module("sim.market_allocation"))
     importlib.reload(_engine_module)
     importlib.reload(importlib.import_module("sim.ordinary_bots"))
     importlib.reload(importlib.import_module("sim.bot_forecast_prepared"))
     importlib.reload(importlib.import_module("sim.bot_market_forecast"))
+    importlib.reload(importlib.import_module("sim.bot_balanced_strategy"))
     importlib.reload(_bots_module)
     importlib.reload(importlib.import_module("sim.report_pdf"))
     importlib.reload(importlib.import_module("sim.local_launcher"))
@@ -104,8 +106,10 @@ from sim.db import (
     rollback_latest_settled_round,
     restore_database_bytes,
     save_kds_preset,
+    salary_ma_large_threshold,
     set_setting,
     settings_dict,
+    sync_auto_ma_threshold,
     setup_status,
     start_competition,
     submission_status,
@@ -138,7 +142,7 @@ from sim.ai_training import (
 from sim.defaults import GLOBAL_SETTING_LABELS, MARKET_COLUMNS
 from sim.chart_palette import wealth_color_range
 from sim.fluctuations import KINDS as FLUCTUATION_KINDS, markets_for_round, plans as fluctuation_plans, save_plans as save_fluctuation_plans
-from sim.engine import available_loan_limit, current_company_net_assets, loan_ceiling_for_round, market_size, settle_round, weighted_market_average
+from sim.engine import available_loan_limit, current_company_net_assets, loan_ceiling_for_round, ma_threshold_for_round, market_size, settle_round, weighted_market_average
 from sim.report_pdf import build_round_report_pdf
 from sim.finance import asset_reconciliation, build_finance_ledger
 from sim.genius import has_genius_access, plan_genius_decision, set_genius_access, write_decision
@@ -924,7 +928,7 @@ def render_login() -> None:
               <div class="login-brand"><span>ASIA</span> BUSINESS SIMULATION</div>
               <div class="login-welcome">WELCOME</div>
               <div class="login-subtitle">全新商业挑战 · 多城市经营决策系统</div>
-              <div class="login-subtitle">2026.12.03 · 国赛正式版 N2</div>
+              <div class="login-subtitle">2026.12.05 · 国赛正式版 N3.3</div>
               <div class="sim-visual" aria-hidden="true">
                 <div class="sim-board"></div>
                 <div class="sim-token one">¥</div>
@@ -2076,12 +2080,14 @@ def render_wealth(company: sqlite3.Row | None, admin: bool = False) -> None:
     latest = frame.sort_values("轮次").groupby("队伍", as_index=False).tail(1).sort_values("净资产", ascending=False)
     ranking_order = latest["队伍"].tolist()
     team_order = [f"{item['code']} · {item['name']}" for item in companies]
+    from sim.wealth_jpg import wealth_axis_range
+    ymin, ymax, _ = wealth_axis_range(frame["净资产"])
     chart = (
         alt.Chart(frame)
         .mark_line(point=alt.OverlayMarkDef(size=58), strokeWidth=2.2)
         .encode(
             x=alt.X("轮次:Q", title="Round", scale=alt.Scale(domain=[0, max_round], nice=False), axis=alt.Axis(values=list(range(0, max_round + 1)), tickMinStep=1)),
-            y=alt.Y("净资产:Q", title="Net Assets (RMB)", scale=alt.Scale(zero=False), axis=alt.Axis(format=",")),
+            y=alt.Y("净资产:Q", title="Net Assets (RMB)", scale=alt.Scale(domain=[ymin, ymax], zero=False, nice=False), axis=alt.Axis(format=",")),
             color=alt.Color("队伍:N", title=None, sort=ranking_order, legend=alt.Legend(orient="right"),
                             scale=alt.Scale(domain=ranking_order, range=wealth_color_range(team_order, ranking_order))),
             tooltip=[alt.Tooltip("队伍:N"), alt.Tooltip("轮次:Q", format=".0f"), alt.Tooltip("净资产:Q", format=",.0f")],
@@ -2929,6 +2935,8 @@ def render_admin_kds() -> None:
         markets = all_rows(conn, "SELECT * FROM market_config ORDER BY city")
         started_row = one(conn, "SELECT COUNT(*) AS n FROM rounds WHERE status<>'waiting' OR starts_at IS NOT NULL")
         presets = all_rows(conn, "SELECT name,payload_json FROM kds_presets ORDER BY created_at,name")
+        active_round = current_round(conn)
+        ma_round_estimate = ma_threshold_for_round(conn, int(active_round["round_no"]) if active_round else 1)
     st.download_button(
         "下载公开 KDS PDF", build_public_kds_pdf(settings, markets),
         file_name="Public_KDS.pdf", mime="application/pdf", use_container_width=True,
@@ -2956,14 +2964,28 @@ def render_admin_kds() -> None:
             st.rerun()
         note_col.info("KDS 当前已临时解锁；退出登录或点击“重新锁定”后恢复锁定。")
     st.caption("MA 工资修正为试运行规则：1 表示按实际在岗人数加权的工资/主场岗位均薪修正，0 关闭；报表原始指数不变。该系数尚未校准为官方公式。")
+    ma_default = salary_ma_large_threshold(markets)
+    ma_auto = st.toggle(
+        GLOBAL_SETTING_LABELS["cpi_ma_threshold_auto"],
+        value=bool(settings["cpi_ma_threshold_auto"]),
+        key=f"setting_{revision}_cpi_ma_threshold_auto", disabled=not unlocked,
+        help="开启后保存全局 KDS 生效：默认按城市初始工资计算，结算时改用该轮各城市 avg 工资。关闭后使用手动固定门槛。",
+    )
+    st.caption(f"初始默认门槛 =（最高工人工资 + 最低工人工资 + 最高工程师工资 + 最低工程师工资）÷ 4 × 0.2 = {ma_default:,.2f}。自动模式下，每轮结算按相同公式改用该轮各城市的 avg 工资；无人用工的城市采用该城市工资基准，工资波动一并计入。")
+    if settings["cpi_ma_threshold_auto"]:
+        st.caption(f"按已公布 avg 工资估算的本轮大量门槛：{ma_round_estimate:,.2f}；最终数值以本轮结算 avg 为准。")
     with st.form("global_kds"):
-        values: dict[str, Any] = {}
-        items = [key for key in GLOBAL_SETTING_LABELS if key in settings]
+        values: dict[str, Any] = {"cpi_ma_threshold_auto": int(ma_auto)}
+        items = [key for key in GLOBAL_SETTING_LABELS if key in settings and key != "cpi_ma_threshold_auto"]
         for start in range(0, len(items), 3):
             cols = st.columns(3)
             for offset, key in enumerate(items[start:start + 3]):
                 default = settings[key]
-                if key == "national_fluctuations_enabled":
+                if key == "cpi_ma_large_threshold":
+                    values[key] = cols[offset].number_input(GLOBAL_SETTING_LABELS[key], min_value=0.0,
+                        value=ma_default if ma_auto else float(default), step=0.25,
+                        key=f"setting_{revision}_{key}_{int(ma_auto)}", disabled=not unlocked or ma_auto)
+                elif key == "national_fluctuations_enabled":
                     values[key] = int(cols[offset].toggle(GLOBAL_SETTING_LABELS[key], value=bool(default), key=f"setting_{revision}_{key}", disabled=not unlocked))
                 elif key == "cpi_ma_salary_exponent":
                     values[key] = cols[offset].number_input(GLOBAL_SETTING_LABELS[key], min_value=0.0, max_value=4.0,
@@ -2988,6 +3010,7 @@ def render_admin_kds() -> None:
             with connect() as conn:
                 for key, value in values.items():
                     set_setting(conn, key, value)
+                sync_auto_ma_threshold(conn)
             flash("success", "全局 KDS 已保存。")
             st.rerun()
 
@@ -3021,6 +3044,7 @@ def render_admin_kds() -> None:
                     values_sql = [int(bool(record["home_enabled"]))] + [float(record[column]) for column in numeric_columns]
                     assignments = ["home_enabled=?"] + [f"{column}=?" for column in numeric_columns]
                     conn.execute(f"UPDATE market_config SET {','.join(assignments)} WHERE city=?", (*values_sql, record["city"]))
+                sync_auto_ma_threshold(conn)
             flash("success", "城市 KDS 已保存。")
             st.rerun()
         except (TypeError, ValueError) as exc:
@@ -3038,6 +3062,7 @@ def render_admin_kds() -> None:
                     "transport_cost,worker_training_cost,engineer_training_cost) VALUES(?,1,0,0,0,0,0,0,0,0,0,1,0.01,0,?,0,0,0)",
                     (city.strip(), get_setting(conn, "price_max", 25_000.0)),
                 )
+                sync_auto_ma_threshold(conn)
             flash("success", f"已新增城市 {city.strip()}，请补充参数。")
             st.rerun()
         except sqlite3.IntegrityError:
@@ -3060,6 +3085,7 @@ def render_admin_kds() -> None:
         try:
             with connect() as conn:
                 delete_city(conn, selected_city_for_delete)
+                sync_auto_ma_threshold(conn)
             flash("success", f"城市 {selected_city_for_delete} 已删除。")
             st.rerun()
         except ValueError as exc:
@@ -3635,7 +3661,7 @@ def main() -> None:
         }
         with st.sidebar:
             st.markdown("## ABS · Bot 本地版")
-            st.caption("2026.12.03 国赛正式版 N2 · 本机多核运算")
+            st.caption("2026.12.05 国赛正式版 N3.3 · 本机多核运算")
             page = st.radio("导航", list(pages), label_visibility="collapsed", key="local_navigation")
         pages[page]()
         if not _running_under_app_test():

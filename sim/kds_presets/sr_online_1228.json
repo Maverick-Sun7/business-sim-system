@@ -32,7 +32,8 @@
     "loan_asset_threshold": 15000000,
     "global_max_loan": 10000000,
     "qi_safe_multiplier": 1.1,
-    "cpi_ma_large_threshold": 1300,
+    "cpi_ma_large_threshold": 810.25,
+    "cpi_ma_threshold_auto": 1,
     "cpi_price_power": 8
   },
   "markets": [

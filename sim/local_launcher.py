@@ -48,6 +48,7 @@ _WORKER_FILES = (
     "sim/ordinary_bots.py",
     "sim/bot_joint_pricing.py",
     "sim/bot_market_forecast.py",
+    "sim/market_allocation.py",
     "sim/bots.py",
     "sim/cpi.py",
     "sim/db.py",

@@ -1,11 +1,51 @@
 import copy
 import unittest
-from sim.bot_balanced_strategy import (price_pool_share,price_investment_profiles,
+from sim.bot_balanced_strategy import (price_pool_share,price_investment_profiles,retain_adaptive_candidates,
                                       response_fields,select_balanced_candidate,tactical_neighbors)
 from sim.bot_market_forecast import forecast_market_sales
 from sim import bots
 
 class BalancedStrategyTests(unittest.TestCase):
+    def test_single_investment_and_cheap_secondary_routes_are_not_forced_to_buy_three(self):
+        rows=self.profiles()
+        for dimension in ('ma','qi'):
+            choices=[r for r in rows if r['strategy_family']=='single-'+dimension]
+            self.assertTrue(choices)
+            self.assertTrue(all(r[dimension]>0 and r['qi' if dimension=='ma' else 'ma']==0
+                                and not any(r['marketing'].values()) for r in choices))
+            self.assertLess(min(r[dimension] for r in choices), 3 if dimension=='ma' else 1)
+            self.assertTrue(any(r[dimension]>(9000 if dimension=='ma' else 1000) for r in choices))
+        self.assertTrue(any(r['ma']==r['qi']==0 and any(r['marketing'].values())
+                            for r in rows if r['strategy_family']=='single-mi'))
+
+    def test_profitable_adaptive_bid_survives_template_seeding(self):
+        adaptive=dict(ma=2345.,qi=0.,marketing={0:0.},price_ratio=.97,predicted_profit=90.)
+        fixed=dict(ma=1495.,qi=575.,marketing={0:1000.},price_ratio=.95,predicted_profit=80.)
+        self.assertIn(adaptive,retain_adaptive_candidates([fixed,adaptive],limit=2))
+
+    def test_opening_cheap_quality_can_sell_out_through_secondary_without_ma_or_mi(self):
+        # A real funded rival opens investment demand but has little stock.
+        # Forecast primary CPI alone would miss this profitable opening route.
+        from sim.market_allocation import redistribute_secondary_sales
+        cheap=dict(company_id=1,available=100,ma_index=0,qi_index=.088,
+                   cities={'A':dict(agents=1,marketing=0,price=1990)})
+        rival=dict(company_id=2,available=50,ma_index=2600,qi_index=80,
+                   cities={'A':dict(agents=1,marketing=500000,price=1800)})
+        from unittest.mock import patch
+        import sim.bot_market_forecast as module
+        # Verify this is an existing secondary opportunity, independent of the
+        # new cross-price quota; otherwise a bot fix could hide behind a rule change.
+        def legacy(**kwargs):
+            kwargs.pop('market_sizes',None)
+            return redistribute_secondary_sales(**kwargs)
+        with patch.object(module,'redistribute_secondary_sales',legacy):
+            result=forecast_market_sales(players=[rival,cheap],markets=[dict(city='A',
+                market_size=10000,max_price=2000,base_average_price=1000)],
+                ma_large_threshold=1300,price_power=8)
+        own=result['companies'][1]
+        self.assertEqual(own['sold_total'],100)
+        self.assertLess(own['visible_total'],100)
+
     def test_unsaturated_market_maximizes_own_profit_without_denial_bonus(self):
         discount=dict(predicted_profit=10e6,response_profit=10e6,strongest_rival_profit=-100e6)
         higher=dict(predicted_profit=12e6,response_profit=9e6,strongest_rival_profit=30e6)

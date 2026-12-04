@@ -22,6 +22,7 @@ def test_preset_roundtrip_only_updates_kds(database):
         payload["settings"].update(initial_cash=18_000_000, cpi_price_power=12)
         payload["markets"] = [r for r in payload["markets"] if r["city"] in {"广州", "深圳"}]
         payload["markets"][0].update(transport_cost=123, worker_training_cost=987)
+        payload = db._validate_kds_snapshot(payload)
         db.save_kds_preset(conn, "两城场", payload)
         db.set_setting(conn, "test_round_enabled", 1)
         db.set_setting(conn, "total_rounds", 8)
@@ -108,3 +109,31 @@ def test_admin_save_and_apply_refresh_the_fields(database):
     app.button(key="kds_preset_apply").click().run()
     assert not app.exception
     assert next(widget for widget in app.number_input if widget.label == "初始现金").value == 18_000_000
+
+
+def test_admin_ma_default_can_be_disabled_and_restored(database):
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=25)
+    app.session_state["auth"] = {"role": "admin"}
+    app.run()
+    app.sidebar.radio[0].set_value("KDS 设置").run()
+    toggle = lambda: next(w for w in app.toggle if w.label == "MA 门槛随城市 avg 工资自动调整")
+    threshold = lambda: next(w for w in app.number_input if w.label == "MA 大量 CPI 门槛")
+    save = lambda: next(w for w in app.button if w.label == "保存全局 KDS")
+    assert toggle().value and threshold().disabled
+    assert threshold().value == 820
+    toggle().set_value(False).run()
+    assert not threshold().disabled
+    threshold().set_value(1555.25)
+    save().click().run()
+    assert not app.exception
+    with db.connect() as conn:
+        assert db.get_setting(conn, "cpi_ma_threshold_auto") == 0
+        assert db.get_setting(conn, "cpi_ma_large_threshold") == 1555.25
+    toggle().set_value(True).run()
+    save().click().run()
+    assert not app.exception
+    with db.connect() as conn:
+        assert db.get_setting(conn, "cpi_ma_threshold_auto") == 1
+        assert db.get_setting(conn, "cpi_ma_large_threshold") == 820

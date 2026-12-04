@@ -32,7 +32,7 @@ class SuperBotActualBudgetTest(unittest.TestCase):
         db.set_setting(self.conn, "global_max_loan", 0)
         self.conn.execute("INSERT INTO rounds(round_no,status) VALUES(5,'open')")
 
-    def plan_and_settle(self, cash):
+    def plan_and_settle(self, cash, *, staff=(1000, 500)):
         cursor = self.conn.execute(
             "INSERT INTO companies(code,name,password_hash,home_city,cash,"
             "product_inventory,is_bot,is_super_bot,setup_submitted_at,created_at) "
@@ -40,7 +40,7 @@ class SuperBotActualBudgetTest(unittest.TestCase):
             (cash, self.db.now_iso(), self.db.now_iso()),
         )
         company_id = int(cursor.lastrowid)
-        for role, count in (("worker", 1000), ("engineer", 500)):
+        for role, count in zip(("worker", "engineer"), staff):
             self.conn.execute(
                 "INSERT INTO employee_cohorts(company_id,role,count,hire_round) VALUES(?,?,?,1)",
                 (company_id, role, count),
@@ -213,6 +213,74 @@ class SuperBotActualBudgetTest(unittest.TestCase):
         self.assertAlmostEqual(city['marketing_investment'], report['finance']['marketing'])
         self.assertAlmostEqual(report['production']['component_material_unit_price'], base['component_material'] * 1.1)
         self.assertAlmostEqual(report['production']['product_storage_unit_price'], base['product_storage'] * 1.1)
+
+    def add_away_market(self):
+        self.conn.execute(
+            "INSERT INTO market_config SELECT '深圳',home_enabled,max_loan,min_loan,interest_rate,"
+            "worker_initial_salary,engineer_initial_salary,component_material,product_material,"
+            "component_storage,product_storage,population,penetration,initial_avg_price,max_price,"
+            "transport_cost,worker_training_cost,engineer_training_cost FROM market_config WHERE city='广州'"
+        )
+
+    def test_freight_can_make_home_focus_beat_opening_away_branches(self):
+        self.add_away_market()
+        self.db.set_setting(self.conn, 'transport_cost', 30000)
+        proposals = []
+        original = self.bots._super_home_market_candidates
+
+        def inspect(**kwargs):
+            rows = original(**kwargs)
+            proposals.extend(rows)
+            return rows
+
+        with patch.object(self.bots, '_super_home_market_candidates', side_effect=inspect):
+            decision, _, result, report = self.plan_and_settle(12_000_000, staff=(0, 0))
+        self.assertTrue(proposals)
+        self.assertTrue(any(p[0]['marketing_total'] >= 3_600_000 for p in proposals),
+                        'Large home MI must reach the exact forecast, not die in a coarse shortlist')
+        away = self.db.one(self.conn, "SELECT * FROM city_decisions WHERE city='深圳' AND round_no=5")
+        self.assertEqual(away['agent_delta'], 0)
+        self.assertEqual(away['marketing_investment'], 0)
+        self.assertEqual(report['finance']['transport'], 0)
+        self.assertGreater(result['sold'], 0)
+        self.assertEqual(result['produced'], decision['production_volume'])
+
+    def test_full_home_still_allows_profitable_away_expansion_after_freight(self):
+        self.add_away_market()
+        self.db.set_setting(self.conn, 'transport_cost', 4000)
+        self.conn.execute("UPDATE market_config SET population=1000,penetration=.02 WHERE city='广州'")
+        decision, _, result, report = self.plan_and_settle(12_000_000, staff=(0, 0))
+        away = self.db.one(self.conn, "SELECT * FROM city_decisions WHERE city='深圳' AND round_no=5")
+        self.assertGreater(away['agent_delta'], 0)
+        away_sold = sum(row['sold'] for row in report['sales'] if row['city'] == '深圳')
+        self.assertGreater(away_sold, 0)
+        self.assertAlmostEqual(report['finance']['transport'], away_sold * 4000)
+        self.assertGreater(result['net_profit'], 0)
+        self.assertEqual(result['produced'], decision['production_volume'])
+
+    def test_large_home_mi_can_win_against_a_funded_investment_rival(self):
+        self.add_away_market()
+        self.db.set_setting(self.conn, 'transport_cost', 30000)
+        rival = self.conn.execute(
+            "INSERT INTO companies(code,name,password_hash,home_city,cash,product_inventory,"
+            "setup_submitted_at,created_at) VALUES('H','H','unused','广州',2000000000,150000,?,?)",
+            (self.db.now_iso(), self.db.now_iso()),
+        ).lastrowid
+        self.conn.execute("INSERT INTO employee_cohorts(company_id,role,count,hire_round) VALUES(?,'worker',1,1)", (rival,))
+        self.conn.execute("INSERT INTO agents(company_id,city,count) VALUES(?,'广州',3)", (rival,))
+        self.conn.execute(
+            "INSERT INTO decisions(company_id,round_no,worker_salary,engineer_salary,"
+            "management_investment,quality_investment,submitted_at,is_draft) "
+            "VALUES(?,5,3300,6400,10000000,1000000000,?,0)", (rival, self.db.now_iso()))
+        self.conn.execute("INSERT INTO city_decisions(company_id,round_no,city,price) VALUES(?,5,'广州',25000)", (rival,))
+        decision, city, result, report = self.plan_and_settle(50_000_000, staff=(0, 0))
+        self.assertGreater(city['marketing_investment'], 1_000_000)
+        self.assertAlmostEqual(report['finance']['marketing'], city['marketing_investment'])
+        self.assertEqual(report['finance']['transport'], 0)
+        self.assertGreater(result['net_profit'], 0)
+        self.assertEqual(result['produced'], decision['production_volume'])
+        away = self.db.one(self.conn, "SELECT * FROM city_decisions WHERE company_id=? AND city='深圳' AND round_no=5", (result['company_id'],))
+        self.assertEqual(away['agent_delta'], 0)
 
 
 if __name__ == "__main__":

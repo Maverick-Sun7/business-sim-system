@@ -4,7 +4,35 @@ import math
 from PIL import Image
 import pytest
 
-from sim.wealth_jpg import REFERENCE_COLORS, build_wealth_jpg, wealth_series
+from sim.wealth_jpg import REFERENCE_COLORS, build_wealth_jpg, wealth_series, wealth_axis_range
+
+
+@pytest.mark.parametrize('values', [
+    [10_300_000, 15_000_000, 23_786_607],
+    [15_000_000, 15_001_000],
+    [-23_000_000, -10_000_000],
+    [-4_000_000, 20_000_000],
+    [0, 0], [15_000_000] * 4,
+])
+def test_adaptive_axis_preserves_all_values_and_uses_the_change_range(values):
+    lower, upper, step = wealth_axis_range(values)
+    assert lower < min(values) <= max(values) < upper
+    assert step > 0
+    assert 4 <= (upper - lower) / step <= 10
+    if min(values) > 0:
+        assert lower > 0  # Capital is not forced into empty space below the curves.
+    if min(values) != max(values):
+        assert (upper - lower) < 1.75 * (max(values) - min(values))
+
+
+def test_axis_includes_outlying_teams_beyond_the_ranking_panel():
+    names = [f'C{i}' for i in range(25)]
+    records = [{'队伍':team, '轮次':r, '净资产':15_000_000 if r == 0 else 20_000_000 - i * 100}
+               for i, team in enumerate(names) for r in range(2)]
+    records[-1]['净资产'] = -50_000_000
+    series = wealth_series(records, names)
+    lower, upper, _ = wealth_axis_range(v for _, points, _ in series for _, v in points)
+    assert lower < -50_000_000 and upper > 20_000_000
 
 
 def test_latest_result_orders_legend_using_reference_palette():

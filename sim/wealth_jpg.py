@@ -38,6 +38,29 @@ def wealth_series(records, team_order):
     return [(team, grouped[team], colors[index]) for index, team in enumerate(rank)]
 
 
+def wealth_axis_range(values):
+    """Fit one linear scale to all histories, with readable ticks and padding.
+
+    A wealth curve need not start at zero: forcing it hides changes when every
+    team starts with substantial capital. Never discard a low-ranked outlier
+    or reset the baseline per team. Constant histories get a symmetric range.
+    """
+    values = [float(value) for value in values]
+    if not values or not all(math.isfinite(value) for value in values):
+        raise ValueError('财富曲线数据无效。')
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    padding = span * .06 if span else max(1., abs(lo) * .04)
+    lower, upper = lo - padding, hi + padding
+    rough = (upper - lower) / 7
+    magnitude = 10 ** math.floor(math.log10(rough))
+    step = next(x * magnitude for x in (1, 2, 2.5, 5, 10) if x * magnitude >= rough)
+    # Round the frame more finely than its grid. Rounding both bounds to a
+    # full tick can add almost two empty intervals around a narrow history.
+    quantum = step / 5
+    return math.floor(lower / quantum) * quantum, math.ceil(upper / quantum) * quantum, step
+
+
 def build_wealth_jpg(records, team_order, title='Business Simulation', total_rounds=0):
     """Render authorized records only; this function never reads the database."""
     series = wealth_series(records, team_order)
@@ -81,17 +104,10 @@ def build_wealth_jpg(records, team_order, title='Business Simulation', total_rou
     draw.text((start + draw.textlength(prefix, font=heading), 45), title, font=heading, fill=green)
 
     values = [v for _, points, _ in series for _, v in points]
-    lo, hi = min(0, min(values)), max(0, max(values))
-    span = hi - lo or max(1, abs(hi) * .1)
-    rough = span / 7
-    magnitude = 10 ** math.floor(math.log10(rough))
-    step = next(x * magnitude for x in (1, 2, 2.5, 5, 10) if x * magnitude >= rough)
-    ymin = math.floor(lo / step) * step
-    ymax = math.ceil(hi / step) * step
-    if ymin == ymax:
-        ymax = ymin + step
-    tick_labels = [f'{ymin + i * step:,.0f}' if step >= 1 else f'{ymin + i * step:,.2f}'
-                   for i in range(round((ymax - ymin) / step) + 1)]
+    ymin, ymax, step = wealth_axis_range(values)
+    first_tick = math.ceil(ymin / step) * step
+    y_ticks = [first_tick + i * step for i in range(math.floor((ymax - first_tick) / step + 1e-9) + 1)]
+    tick_labels = [f'{value:,.0f}' if step >= 1 else f'{value:,.2f}' for value in y_ticks]
     left = max(left, math.ceil(max(draw.textlength(label, font=small) for label in tick_labels)) + 150)
     last_round = max(r for _, points, _ in series for r, _ in points)
     # Keep the final points close to the ranking panel. Future empty rounds
@@ -102,8 +118,7 @@ def build_wealth_jpg(records, team_order, title='Business Simulation', total_rou
         return (left + round_no / xmax * (right - left), bottom - (value - ymin) / (ymax - ymin) * (bottom - top))
 
     draw.rectangle((left, top, right, bottom), fill='#fffef8')
-    for i in range(round((ymax - ymin) / step) + 1):
-        value = ymin + i * step
+    for value in y_ticks:
         y = xy(0, value)[1]
         draw.line((left, y, right, y), fill=grid, width=2)
         label = f'{value:,.0f}' if step >= 1 else f'{value:,.2f}'

@@ -184,6 +184,7 @@ class NationalFluctuationTests(unittest.TestCase):
         self.begin(2, 'cost', 1)
         # Even a pre-drawn future round must stay outside this round's scope.
         wave.prepare_round(self.conn, 4)
+        self.conn.execute("UPDATE round_fluctuations SET kind='loan',direction=1 WHERE round_no=4")
         public = engine.preview_round_operations(self.conn, 2)[1]
         before = self.conn.serialize()
         with wave.super_bot_foresight(2):
@@ -223,6 +224,7 @@ class NationalFluctuationTests(unittest.TestCase):
         from sim import remote_worker as remote
         self.begin(2, 'cost', 1)
         wave.prepare_round(self.conn, 4)
+        self.conn.execute("UPDATE round_fluctuations SET kind='loan',direction=1 WHERE round_no=4")
         self.conn.commit()
         request = remote.create_remote_request(self.conn, 2, company_id=1)
         state = remote.decode_snapshot(request)

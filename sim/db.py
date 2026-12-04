@@ -20,7 +20,7 @@ from .defaults import DEFAULT_MARKETS, DEFAULT_SETTINGS, GLOBAL_SETTING_LABELS
 BASE_DIR = Path(__file__).resolve().parents[1]
 DB_PATH = Path(os.environ.get("SIM_DB_PATH", BASE_DIR / "data" / "sim.db"))
 LOCAL_BOT_ONLY = os.environ.get("SIM_LOCAL_BOT_ONLY") == "1"
-DB_API_VERSION = 16
+DB_API_VERSION = 17
 OBOS_PRESET_NAME = "25人OBOS"
 SMALL_FIELD_PRESET_NAME = "3人2000场"
 KDS_SETTING_FIELDS = {key: label for key, label in GLOBAL_SETTING_LABELS.items()
@@ -112,9 +112,28 @@ def settings_dict(conn: sqlite3.Connection) -> dict[str, float | int | str]:
     return result
 
 
+def salary_ma_large_threshold(markets, worker_averages=None, engineer_averages=None) -> float:
+    """Midpoint of each role's city salary extremes, then midpoint of roles."""
+    rows = list(markets)
+    if not rows:
+        raise ValueError("计算 MA 默认门槛需要至少一个城市。")
+    wages = [[float((averages or {}).get(row["city"], row[key])) for row in rows]
+             for key, averages in (("worker_initial_salary", worker_averages),
+                                   ("engineer_initial_salary", engineer_averages))]
+    if any(not math.isfinite(value) or value < 0 for role in wages for value in role):
+        raise ValueError("城市工资必须是有效的非负数字。")
+    return sum(min(role) + max(role) for role in wages) / 4.0 * 0.2
+
+
+def sync_auto_ma_threshold(conn: sqlite3.Connection) -> None:
+    if get_setting(conn, "cpi_ma_threshold_auto", 0, int):
+        threshold = salary_ma_large_threshold(all_rows(conn, "SELECT * FROM market_config"))
+        set_setting(conn, "cpi_ma_large_threshold", threshold)
+
+
 def kds_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     from .fluctuations import plans
-    return {
+    snapshot = {
         "version": 1,
         "fluctuation_plan": plans(conn),
         "settings": {key: get_setting(conn, key, DEFAULT_SETTINGS[key], type(DEFAULT_SETTINGS[key]))
@@ -123,6 +142,9 @@ def kds_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
             conn, f"SELECT {','.join(KDS_MARKET_FIELDS)} FROM market_config ORDER BY city"
         )],
     }
+    if snapshot["settings"]["cpi_ma_threshold_auto"]:
+        snapshot["settings"]["cpi_ma_large_threshold"] = salary_ma_large_threshold(snapshot["markets"])
+    return snapshot
 
 
 def _kds_number(value: Any, label: str, *, integer: bool = False) -> float | int:
@@ -142,12 +164,17 @@ def _validate_kds_snapshot(payload: Any) -> dict[str, Any]:
         settings = {**settings, "cpi_ma_salary_exponent": DEFAULT_SETTINGS["cpi_ma_salary_exponent"]}
     if isinstance(settings, dict) and "national_fluctuations_enabled" not in settings:
         settings = {**settings, "national_fluctuations_enabled": 0}
+    # Legacy user exports retain their explicit threshold; bundled defaults opt in.
+    if isinstance(settings, dict) and "cpi_ma_threshold_auto" not in settings:
+        settings = {**settings, "cpi_ma_threshold_auto": 0}
     if not isinstance(settings, dict) or set(settings) != set(KDS_SETTING_FIELDS):
         raise ValueError("KDS 全局参数不完整或包含未知字段，请使用本系统导出的预设 JSON。")
     settings = {key: _kds_number(settings[key], label, integer=type(DEFAULT_SETTINGS[key]) is int)
                 for key, label in KDS_SETTING_FIELDS.items()}
     if settings["national_fluctuations_enabled"] not in (0, 1):
         raise ValueError("国赛波动开关只能为 0 或 1。")
+    if settings["cpi_ma_threshold_auto"] not in (0, 1):
+        raise ValueError("MA 自动门槛开关只能为 0 或 1。")
     if settings["cpi_ma_salary_exponent"] > 4.0:
         raise ValueError("MA 工资修正强度必须在 0 到 4 之间。")
     positive = ("component_workers", "component_hours", "product_engineers", "product_hours",
@@ -173,6 +200,8 @@ def _validate_kds_snapshot(payload: Any) -> dict[str, Any]:
             raise ValueError(f"{city} 的主场开关或贷款区间无效。")
         cities.add(city)
         validated.append(record)
+    if settings["cpi_ma_threshold_auto"]:
+        settings["cpi_ma_large_threshold"] = salary_ma_large_threshold(validated)
     from .fluctuations import validate_plan
     return {"version": 1, "settings": settings, "markets": sorted(validated, key=lambda r: r["city"]),
             "fluctuation_plan": validate_plan(payload.get("fluctuation_plan", []))}
@@ -210,13 +239,27 @@ def _seed_kds_presets(conn: sqlite3.Connection) -> None:
             (SMALL_FIELD_PRESET_NAME, json.dumps(snapshot, ensure_ascii=False), now_iso()),
         )
 
-    # Seed new sheets into existing installations too. Never change an existing
-    # saved preset or the active match when upgrading the bundled library.
+    # Seed new sheets into existing installations. Custom presets and the
+    # active match are preserved; unchanged bundled defaults can be upgraded.
     for bundled in sorted(Path(__file__).with_name("kds_presets").glob("*.json")):
         payload = json.loads(bundled.read_text(encoding="utf-8"))
         name = payload["name"]
         if not one(conn, "SELECT 1 FROM kds_presets WHERE name=?", (name,)):
             save_kds_preset(conn, name, payload)
+        else:
+            # Upgrade only unchanged bundled defaults, never a customised preset.
+            stored = json.loads(one(conn, "SELECT payload_json FROM kds_presets WHERE name=?", (name,))[0])
+            if "cpi_ma_threshold_auto" not in stored.get("settings", {}):
+                try:
+                    old = _validate_kds_snapshot(stored)
+                except (ValueError, TypeError, KeyError):
+                    # Legacy archives may need repair before they can be applied.
+                    continue
+                legacy = _validate_kds_snapshot(payload)
+                legacy["settings"].update(cpi_ma_threshold_auto=0, cpi_ma_large_threshold=1300.0)
+                if old == legacy:
+                    conn.execute("UPDATE kds_presets SET payload_json=? WHERE name=?",
+                                 (json.dumps(_validate_kds_snapshot(payload), ensure_ascii=False), name))
 
 
 def apply_kds_preset(conn: sqlite3.Connection, name: str, *, rebuild_bot_roster: bool = False) -> None:
@@ -260,6 +303,7 @@ def apply_kds_preset(conn: sqlite3.Connection, name: str, *, rebuild_bot_roster:
     )
     conn.executemany("DELETE FROM market_config WHERE city=?", [(row["city"],) for row in all_rows(
         conn, "SELECT city FROM market_config") if row["city"] not in cities])
+    sync_auto_ma_threshold(conn)
     conn.execute("UPDATE companies SET cash=? WHERE cash=?", (payload["settings"]["initial_cash"], prior_cash))
     if rebuild_bot_roster:
         ranked_homes = ranked_bot_home_cities(conn)
@@ -492,6 +536,13 @@ def init_db() -> None:
         decision_columns = {row["name"] for row in all_rows(conn, "PRAGMA table_info(decisions)")}
         if "is_draft" not in decision_columns:
             conn.execute("ALTER TABLE decisions ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0")
+        if (one(conn, "SELECT 1 FROM settings WHERE key='cpi_ma_threshold_auto'") is None
+                and one(conn, "SELECT 1 FROM settings WHERE key='cpi_ma_large_threshold'") is not None):
+            started = any(one(conn, sql) for sql in (
+                "SELECT 1 FROM rounds WHERE status<>'waiting' OR starts_at IS NOT NULL LIMIT 1",
+                "SELECT 1 FROM decisions LIMIT 1", "SELECT 1 FROM results LIMIT 1"))
+            legacy_default = get_setting(conn, "cpi_ma_large_threshold", 1300.0) == 1300.0
+            set_setting(conn, "cpi_ma_threshold_auto", int(not started and legacy_default))
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, str(value)))
         if get_setting(conn, "asset_accounting_basis", "", str) != "cash-v1":
@@ -520,6 +571,7 @@ def init_db() -> None:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 DEFAULT_MARKETS,
             )
+        sync_auto_ma_threshold(conn)
         _seed_kds_presets(conn)
         count = one(conn, "SELECT COUNT(*) AS n FROM companies")
         if not LOCAL_BOT_ONLY and count and int(count["n"]) == 0:

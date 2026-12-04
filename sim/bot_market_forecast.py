@@ -5,9 +5,10 @@ from typing import Any, Mapping, Sequence
 
 from .cpi import allocate_city_cpi, investment_average_prices
 from .bot_forecast_prepared import PreparedForecastCity
+from .market_allocation import redistribute_secondary_sales
 
 
-FORECAST_API_VERSION = 4
+FORECAST_API_VERSION = 5
 
 
 def _integer_sales(city_sales: Mapping[str, float], available_units: int | float) -> dict[str, int]:
@@ -31,100 +32,6 @@ def _integer_sales(city_sales: Mapping[str, float], available_units: int | float
         remaining -= 1
     return units
 
-
-def redistribute_secondary_sales(
-    *,
-    company_available: Mapping[int, float],
-    city_primary_sales: Mapping[int, Mapping[str, float]],
-    city_category_capacities: Mapping[int, Mapping[str, Mapping[str, float]]],
-    city_order: Sequence[str],
-) -> tuple[dict[int, dict[str, float]], dict[int, dict[str, dict[str, float]]]]:
-    """Apply settlement's price/investment secondary allocation exactly.
-
-    ``city_category_capacities[company][city]`` must contain ``price`` and
-    ``investment`` visible capacities.  Unused price capacity can only move
-    to a company with positive visible price capacity in that city; investment
-    capacity follows the same isolated rule.  Inputs are copied and never
-    mutated.
-    """
-    company_ids = list(company_available)
-    sales = {
-        company_id: {
-            city: max(0.0, float(city_primary_sales.get(company_id, {}).get(city, 0.0)))
-            for city in city_order
-        }
-        for company_id in company_ids
-    }
-    secondary = {
-        company_id: {
-            city: {"price": 0.0, "investment": 0.0}
-            for city in city_order
-        }
-        for company_id in company_ids
-    }
-    pools = {city: {"price": 0.0, "investment": 0.0} for city in city_order}
-    for city in city_order:
-        for company_id in company_ids:
-            categories = city_category_capacities.get(company_id, {}).get(city, {})
-            price_capacity = max(0.0, float(categories.get("price", 0.0)))
-            investment_capacity = max(0.0, float(categories.get("investment", 0.0)))
-            total_capacity = price_capacity + investment_capacity
-            used_ratio = (
-                min(1.0, sales[company_id][city] / total_capacity)
-                if total_capacity > 0 else 0.0
-            )
-            pools[city]["price"] += price_capacity * (1.0 - used_ratio)
-            pools[city]["investment"] += investment_capacity * (1.0 - used_ratio)
-
-    for _ in range(max(1, len(company_ids) + len(city_order))):
-        remaining = {
-            company_id: max(
-                0.0,
-                float(company_available[company_id]) - sum(sales[company_id].values()),
-            )
-            for company_id in company_ids
-        }
-        moved = 0.0
-        for city in city_order:
-            for category in ("price", "investment"):
-                pool = pools[city][category]
-                candidates = [
-                    (
-                        company_id,
-                        max(
-                            0.0,
-                            float(
-                                city_category_capacities
-                                .get(company_id, {})
-                                .get(city, {})
-                                .get(category, 0.0)
-                            ),
-                        ),
-                    )
-                    for company_id in company_ids
-                    if remaining[company_id] > 1e-9
-                    and float(
-                        city_category_capacities
-                        .get(company_id, {})
-                        .get(city, {})
-                        .get(category, 0.0)
-                    ) > 1e-9
-                ]
-                if pool <= 1e-9 or not candidates:
-                    continue
-                score_sum = sum(score for _, score in candidates)
-                category_moved = 0.0
-                for company_id, score in candidates:
-                    addition = min(remaining[company_id], pool * score / score_sum)
-                    sales[company_id][city] += addition
-                    secondary[company_id][city][category] += addition
-                    remaining[company_id] -= addition
-                    category_moved += addition
-                pools[city][category] = max(0.0, pool - category_moved)
-                moved += category_moved
-        if moved <= 1e-9:
-            break
-    return sales, secondary
 
 
 def forecast_market_sales(
@@ -316,6 +223,7 @@ def forecast_market_sales(
                 for company_id, data in result.items()
             },
             city_order=city_order,
+            market_sizes=market_sizes,
         )
         for company_id, state in states.items():
             result[company_id]["sales"] = final_sales[company_id]

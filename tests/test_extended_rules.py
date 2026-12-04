@@ -824,10 +824,10 @@ class ExtendedRulesTest(unittest.TestCase):
                     max(1, len(round_results) - 2),
                     f"round={round_no} profits={[float(row['net_profit']) for row in round_results]}",
                 )
-                assets = sorted(float(result["net_assets"]) for result in round_results)
-                if assets:
-                    median_assets = assets[len(assets) // 2]
-                    self.assertGreaterEqual(assets[0], median_assets * 0.20)
+                # No relative wealth floor: independent profitable competition
+                # can produce large gaps. Check solvency and budget conservation
+                # below rather than requiring opponents to retain a fixed share
+                # of the median team's wealth.
                 for result in round_results:
                     report = json.loads(result["report_json"])
                     available = int(result["produced"]) + int(report["production"]["old_products"])

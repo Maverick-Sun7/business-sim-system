@@ -11,7 +11,7 @@ from .bot_market_forecast import forecast_market_sales
 from .cpi import agent_mi_benefit, investment_price_factor, salary_ma_multiplier
 from .db import now_iso
 from .defaults import DEFAULT_SETTINGS
-from .engine import market_size, proportional_quits
+from .engine import market_size, proportional_quits, ma_threshold_for_round
 
 
 @dataclass(frozen=True)
@@ -346,6 +346,7 @@ def submit_ordinary_decisions(conn: sqlite3.Connection, round_no: int) -> int:
     configured = dict(conn.execute('SELECT key,value FROM settings'))
     settings = {key: (float(configured.get(key, default)) if isinstance(default, (float, int))
                       else configured.get(key, default)) for key, default in DEFAULT_SETTINGS.items()}
+    settings['cpi_ma_large_threshold'] = ma_threshold_for_round(conn, round_no)
     group = _group(settings)
     from .fluctuations import markets_for_round
     markets = {str(row['city']): row for row in markets_for_round(conn, round_no)}

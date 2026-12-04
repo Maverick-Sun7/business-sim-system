@@ -162,6 +162,9 @@ def _json(value: Any) -> bytes:
 def _state(conn: sqlite3.Connection, *, super_bot_round: int | None = None) -> dict:
     """Only computation inputs: no login hashes, backups or deployment secrets."""
     state = {}
+    visible_round = super_bot_round if super_bot_round is not None else conn.execute(
+        "SELECT COALESCE(MAX(round_no),1) FROM rounds WHERE status<>'waiting' OR starts_at IS NOT NULL"
+    ).fetchone()[0]
     for table in TABLES:
         schema = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
         if schema is None:
@@ -175,7 +178,9 @@ def _state(conn: sqlite3.Connection, *, super_bot_round: int | None = None) -> d
             # Only authenticated Super Bot jobs receive the current locked draw;
             # generic snapshots still expose observations and the loan cap only.
             for record in records:
-                if (not record[columns.index("revealed")] and record[columns.index("kind")] != "loan"
+                visible_loan = (record[columns.index("kind")] == "loan"
+                                and record[columns.index("round_no")] <= visible_round)
+                if (not record[columns.index("revealed")] and not visible_loan
                         and record[columns.index("round_no")] != super_bot_round):
                     record[columns.index("kind")] = "none"
                     record[columns.index("direction")] = 0

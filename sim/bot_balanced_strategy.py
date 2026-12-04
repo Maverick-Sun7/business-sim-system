@@ -121,7 +121,49 @@ def price_investment_profiles(cities, *, ma_line, qi_line, rival_marketing, riva
         row['qi']=max(qi_line*.55,float(rival_qi)*1.08)
         row['marketing']={i:max(row['marketing'][i],float(rival_marketing.get(i,0.))*1.08)
                           for i in cities}
+    # Spending in three pools is optional. A threshold bundle is not a
+    # substitute for comparing the return on MA, QI and local MI independently.
+    # Test cheap secondary access, a threshold bid and a real rival overbid.
+    for dimension, line, rival in (('ma', ma_line, rival_ma), ('qi', qi_line, rival_qi)):
+        for bid in sorted({line / 500. * 1.1, line * 1.05, max(line * 1.05, rival * 1.08)}):
+            for premium in (False, True):
+                add('single-' + dimension, .995 if premium else 1., 0., premium=premium)
+                profiles[-1][dimension] = bid
+    # MI can lead at home or in a contested city without paying global index
+    # bids as well. Focus changes with actual market size and rival spending.
+    for i in focus:
+        for bid in sorted({cities[i]['mi_line'] * .05,
+                           max(cities[i]['mi_line'], float(rival_marketing.get(i, 0.)) * 1.08)}):
+            add('single-mi', 1., 0.)
+            profiles[-1]['marketing'][i] = bid
     return profiles
+
+
+def retain_adaptive_candidates(rows, limit=8):
+    """Keep economically distinct searched bids when adding template seeds.
+
+    The old caller threw these away, leaving only fixed common MA/QI ratios.
+    Bound exact forecasts by retaining the best profit and coverage per bid
+    shape. This changes the search space, never forces a player's strategy.
+    """
+    valid = [row for row in rows if math.isfinite(float(row.get('predicted_profit', -math.inf)))]
+    ordered = sorted(valid, key=lambda r: float(r['predicted_profit']), reverse=True)
+    selected, shapes = [], set()
+    for row in ordered:
+        shape = (row['ma'] > 1., row['qi'] > 1.,
+                 sum(float(v) > 0. for v in row['marketing'].values()),
+                 float(row.get('price_ratio', 1.)) >= .75)
+        if shape not in shapes:
+            selected.append(row)
+            shapes.add(shape)
+        if len(selected) >= limit:
+            break
+    for row in ordered:
+        if len(selected) >= limit:
+            break
+        if not any(row is kept for kept in selected):
+            selected.append(row)
+    return selected
 
 
 def response_fields(rivals, own_cities, city_sold, price_min, *, spare_capacity=None,

@@ -181,7 +181,7 @@ class BotMarketForecastTest(unittest.TestCase):
             path = Path(directory) / "forecast-settlement.db"
             with patch.dict(os.environ, {"SIM_DB_PATH": str(path)}):
                 from sim import db
-                from sim.engine import settle_round
+                from sim.engine import ma_threshold_for_round, settle_round
 
                 with patch.object(db, "DB_PATH", path):
                     db.init_db()
@@ -244,7 +244,7 @@ class BotMarketForecastTest(unittest.TestCase):
                                         {"city": "广州", "market_size": 1000, "max_price": 25000, "base_average_price": 10000},
                                         {"city": "深圳", "market_size": 1500, "max_price": 25000, "base_average_price": 8000},
                                     ],
-                                    ma_large_threshold=1300,
+                                    ma_large_threshold=ma_threshold_for_round(conn, 1),
                                     price_power=power,
                                 )
                                 conn.execute("SAVEPOINT settlement_check")

@@ -15,7 +15,8 @@ from contextlib import closing, contextmanager
 from typing import Any, Callable
 
 from .bot_balanced_strategy import (price_pool_share, price_investment_profiles,
-                                    response_fields, select_balanced_candidate, tactical_neighbors)
+                                    response_fields, select_balanced_candidate, tactical_neighbors,
+                                    retain_adaptive_candidates)
 from .bot_joint_pricing import JointPriceTarget, solve_joint_prices
 from .bot_market_forecast import forecast_market_sales
 from .bot_decision_coach import (
@@ -41,10 +42,11 @@ from .db import all_rows, effective_employee_count, employee_count, get_setting,
 from .engine import (
     available_loan_limit, current_company_net_assets, effective_research_probability,
     loan_ceiling_for_round, preview_round_operations,
+    ma_threshold_for_round,
 )
 
 
-BOT_API_VERSION = 59
+BOT_API_VERSION = 62
 _SUPER_BOT_SUBMISSION_LOCK = threading.Lock()
 _FORECAST_POOL_LOCK = threading.Lock()
 _FORECAST_POOL: ProcessPoolExecutor | None = None
@@ -905,6 +907,55 @@ def _selected_markets(bot: sqlite3.Row | dict[str, Any], markets: list[dict[str,
     return [home_index, *candidates[:max(0, min(len(markets), count) - 1)]]
 
 
+def _super_home_market_candidates(*, markets, home_index, agent_plan, add_agent_cost,
+                                  cash, group_products, estimate_groups, old_products,
+                                  home_size, ma_qi_pairs, home_quotes, mi_bids, budget_for):
+    """Fund a home-focused alternative without paying for new away branches.
+
+    Existing branches remain active and are included in the forecast. Amounts
+    and volumes are probes, not quotas; the caller compares exact after-freight
+    profit with every broad-market proposal under the same field.
+    """
+    plan = {i: ((delta, count) if i == home_index else (0, count - delta))
+            for i, (delta, count) in agent_plan.items()}
+    if plan[home_index][1] <= 0:
+        return []
+    agent_cost = sum(max(0, delta) * add_agent_cost for delta, _ in plan.values())
+    active = [i for i, (_, count) in plan.items() if count > 0]
+    home = str(markets[home_index]['city'])
+    prepared = []
+    for ma, qi in dict.fromkeys(ma_qi_pairs):
+        for amount in sorted(set(mi_bids)):
+            marketing = {i: (amount if i == home_index else 0.) for i in active}
+            quote_budget = lambda output: budget_for(output, ma, qi, marketing, agent_cost)
+            limit, maximum = _max_budgeted_groups(cash, group_products, estimate_groups, quote_budget)
+            if limit < 0:
+                continue
+            # Explore local primary demand, most of the city, and full output.
+            # Full affordable output remains available after saturation too.
+            volumes = {limit, *(min(limit, max(0, math.ceil((home_size * share - old_products)
+                                                          / group_products)))
+                               for share in (.20, .60, 1.))}
+            for count in sorted(volumes):
+                available = old_products + math.floor(count * group_products)
+                if available <= 0:
+                    continue
+                cost = maximum if count == limit else quote_budget(math.floor(count * group_products))
+                for quote in sorted(set(home_quotes)):
+                    routes = {str(markets[i]['city']): {
+                        'agents': plan[i][1], 'marketing': marketing[i],
+                        'price': quote if i == home_index else float(markets[i]['max_price']),
+                    } for i in active}
+                    candidate = dict(ma=ma, qi=qi, marketing=marketing, groups=count,
+                        price_ratio=quote / max(1., float(markets[home_index]['max_price'])),
+                        marketing_total=amount, strategy_family='home-mi',
+                        home_portfolio=True, route_agent_plan=plan,
+                        resolved_city_prices={city: route['price'] for city, route in routes.items()},
+                        budget_max_output=count == limit)
+                    prepared.append((candidate, routes, available, cost))
+    return prepared
+
+
 def _bot_rng(
     bot: sqlite3.Row | dict[str, Any], round_no: int, super_mode: bool, match_seed: str = "",
 ) -> random.Random:
@@ -1137,10 +1188,11 @@ def _forecast_submitted_market(
     """
     official_round = 1 if round_no < 0 else round_no
     growth = float(get_setting(conn, "market_growth", 1.10))
-    ma_threshold = float(get_setting(conn, "cpi_ma_large_threshold", 1300))
     price_power = max(1, int(get_setting(conn, "cpi_price_power", 8)))
     players: dict[int, dict[str, Any]] = {}
     operating_states = preview_round_operations(conn, round_no)
+    ma_threshold = (next(iter(operating_states.values()))["ma_large_threshold"]
+                    if operating_states else ma_threshold_for_round(conn, round_no))
     for row in all_rows(
         conn,
         "SELECT c.id,c.product_inventory,d.worker_delta,d.engineer_delta,d.management_investment,"
@@ -1625,8 +1677,12 @@ def _bot_trial_database(conn: sqlite3.Connection):
         create_tables(trial)
         # Super Bot trials know only their current locked draw. Ordinary
         # forecasts and all future rounds keep the normal information limit.
-        for event in trial.execute("SELECT round_no FROM round_fluctuations WHERE revealed=0 AND kind<>'loan'").fetchall():
-            if not knows_current_event(event['round_no']):
+        visible_round = 1
+        if trial.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rounds'").fetchone():
+            visible_round = trial.execute("SELECT COALESCE(MAX(round_no),1) FROM rounds WHERE status<>'waiting' OR starts_at IS NOT NULL").fetchone()[0]
+        for event in trial.execute("SELECT round_no,kind FROM round_fluctuations WHERE revealed=0").fetchall():
+            visible_loan = event['kind'] == 'loan' and event['round_no'] <= visible_round
+            if not visible_loan and not knows_current_event(event['round_no']):
                 trial.execute("UPDATE round_fluctuations SET kind='none',direction=0 WHERE round_no=?", (event['round_no'],))
         yield trial
 
@@ -2374,7 +2430,7 @@ def _submit_bots(
     transport_cost = setting("transport_cost", 0)
     patent_factor = setting("patent_factor", 0.70)
     tax_rate = min(1.0, max(0.0, setting("tax_rate", 0.20)))
-    ma_threshold = setting("cpi_ma_large_threshold", 1300)
+    ma_threshold = ma_threshold_for_round(conn, round_no)
     qi_safe_multiplier = max(1.0, setting("qi_safe_multiplier", 1.10))
     initial_cash = max(1.0, setting("initial_cash", 15_000_000))
     total_rounds = max(1, int(setting("total_rounds", 5)))
@@ -3193,7 +3249,7 @@ def _submit_bots(
         current_engineers = employee_count(conn, company_id, "engineer")
         staffing_by_production: dict[int, tuple[int, int]] = {}
 
-        def budget_for(production: int) -> dict[str, Any]:
+        def budget_for(production: int, *, route_agent_cost: float | None = None) -> dict[str, Any]:
             components_to_make = max(0, production * component_need - old_components)
             worker_effective = components_to_make * worker_need * worker_hours / 504.0
             engineer_effective = production * engineer_need * engineer_hours / 504.0
@@ -3235,13 +3291,14 @@ def _submit_bots(
             denominator = old_products * 1.2 + production
             quality = qi_index_target * max(1.0, denominator) if use_qi else 0.0
             marketing = dict(marketing_targets)
-            total = staff_cost + material_cost + storage_cost + agent_cost + management + quality + sum(marketing.values())
+            paid_agents = agent_cost if route_agent_cost is None else route_agent_cost
+            total = staff_cost + material_cost + storage_cost + paid_agents + management + quality + sum(marketing.values())
             return {
                 "worker_delta": worker_delta, "engineer_delta": engineer_delta,
                 "workers": workers, "engineers": engineers, "management": management,
                 "quality": quality, "marketing": marketing, "staff_cost": staff_cost,
-                "agent_cost": agent_cost,
-                "core_total": staff_cost + material_cost + storage_cost + agent_cost,
+                "agent_cost": paid_agents,
+                "core_total": staff_cost + material_cost + storage_cost + paid_agents,
                 "material_cost": material_cost,
                 "total": total,
             }
@@ -4555,7 +4612,10 @@ def _submit_bots(
                         i: max((float(r['mi_effective'])/(1.+agent_plan[i][1]*.1)
                                 for r in rival_metrics[i]), default=0.) for i in city_specs
                     }
-                    shortlisted = {}
+                    # Add profile seeds without deleting profitable adaptive bids.
+                    # Keep a bounded subset: exact settlement is the final judge.
+                    shortlisted = {id(row): row for row in retain_adaptive_candidates(
+                        list(shortlisted.values()))}
                     for proposal in price_investment_profiles(
                         city_specs, ma_line=ma_threshold, qi_line=qi_line,
                         rival_marketing=rival_marketing,
@@ -4583,8 +4643,17 @@ def _submit_bots(
                             units += pool_units + size*investment_cpi/100.
                         needed = max(0, math.ceil((units-old_products)/max(1., group['products'])))
                         quotes = {str(markets[i]['city']): q for i,q in proposal['forecast_prices'].items()}
-                        for fraction in (.85, 1.05):
-                            count = max(0, round(needed*fraction))
+                        counts = {max(0, round(needed * fraction)) for fraction in (.85, 1.05)}
+                        if (proposal['strategy_family'] in {'premium-lean', 'single-ma', 'single-qi'}
+                                and not all_markets_full):
+                            # Primary CPI is not the demand ceiling. A tiny
+                            # single investment may buy access to substantial
+                            # secondary sales. Fund and exactly test expansion
+                            # instead of requiring a three-investment bundle.
+                            maximum, _ = _max_budgeted_groups(
+                                cash_budget, group['products'], max(formula_groups, needed), budget_for)
+                            counts.update({maximum, max(0, round(maximum * .5))})
+                        for count in sorted(counts):
                             row = {**proposal, 'forecast_prices': quotes, 'groups': count,
                                    'price_ratio': .95, 'marketing_total': sum(marketing_targets.values()),
                                    'planned_competitive_units': units}
@@ -4943,6 +5012,73 @@ def _submit_bots(
                         updated=select_balanced_candidate([p[0] for p in verified_plans],competition=competition_active)
                         if updated is champion:
                             break
+                    if transport_cost > 0 and not late_disruptor:
+                        # Opening branches is itself an economic choice. The
+                        # ordinary search paid for its network before comparing
+                        # bids, so focused home MI could never reclaim that cash.
+                        home_index = next(i for i in selected if str(markets[i]['city']) == home)
+                        source = max(verified_plans, key=lambda p: float(p[0]['predicted_profit']))[0]
+                        home_cap = min(price_max, float(home_market['max_price']))
+                        local_cost = next(row[3] for row in candidate_city_data if row[0] == home_index)
+                        quotes = {min(home_cap, max(price_min, local_cost * 1.03, value)) for value in (
+                            home_cap * .995, previous_prices[home_index],
+                            float(source['resolved_city_prices'].get(home, home_cap * .95)),
+                        )}
+                        home_size = float(home_market['population']) * float(home_market['penetration']) * growth ** max(0, official_round - 1)
+                        rivals = [float(row['mi_effective']) / (1. + .10 * agent_plan[home_index][1])
+                                  for row in rival_metrics[home_index]]
+                        # Cash bounds the bid, not a fixed MI multiple. Try both
+                        # small seeds and large local overbids; never force spend.
+                        bids = {0., mi_thresholds[home_index] * .05,
+                                mi_thresholds[home_index], max(rivals, default=0.) * 1.08}
+                        bids.update(cash_budget * share for share in (.05, .15, .30, .50))
+                        pairs = [(1., 0.), (ma_threshold * 1.05, qi_line * 1.05),
+                                 (float(source['ma']), float(source['qi']))]
+
+                        def home_budget(output, ma, qi, marketing, fee):
+                            nonlocal ma_index_target, qi_index_target, marketing_targets
+                            ma_index_target, qi_index_target, marketing_targets = ma, qi, marketing
+                            return budget_for(output, route_agent_cost=fee)
+
+                        home_prepared = _super_home_market_candidates(
+                            markets=[{**m, 'max_price': min(price_max, float(m['max_price']))} for m in markets],
+                            home_index=home_index, agent_plan=agent_plan,
+                            add_agent_cost=add_agent_cost, cash=cash_budget,
+                            group_products=group['products'], estimate_groups=formula_groups,
+                            old_products=old_products, home_size=home_size,
+                            ma_qi_pairs=pairs, home_quotes=quotes, mi_bids=bids, budget_for=home_budget)
+                        home_payloads = [dict(forecast_args, players=[*rival_player_list, {
+                            'company_id': company_id, 'available': available,
+                            'ma_index': candidate['ma'], 'qi_index': candidate['qi'],
+                            'ma_multiplier': ma_multiplier, 'cities': routes,
+                        }]) for candidate, routes, available, _ in home_prepared]
+                        for prepared, outcome in zip(home_prepared, _forecast_candidates(home_payloads)):
+                            score_exact(prepared, outcome)
+                        # Test rival replies before these routes can win. Fit
+                        # surplus stock using the home network's actual costs.
+                        home_seeds = sorted(home_prepared,
+                            key=lambda p: float(p[0]['predicted_profit']), reverse=True)[:4]
+                        stress(home_seeds)
+                        home_fitted = []
+                        for source, routes, available, _ in home_seeds:
+                            sold = source['response_sold'] if competition_active else source['predicted_sold']
+                            count = max(0, math.ceil((sold * .99 - old_products) / group['products']))
+                            if count >= source['groups']:
+                                continue
+                            marketing = dict(source['marketing'])
+                            fee = sum(max(0, delta) * add_agent_cost
+                                      for delta, _ in source['route_agent_plan'].values())
+                            cost = home_budget(math.floor(count * group['products']),
+                                               source['ma'], source['qi'], marketing, fee)
+                            if float(cost['total']) <= cash_budget + 1e-9:
+                                home_fitted.append(({**source, 'groups': count, 'response_profits': {}},
+                                    routes, old_products + math.floor(count * group['products']), cost))
+                        for prepared, outcome in zip(home_fitted,
+                                _forecast_candidates([normal_payload(p) for p in home_fitted])):
+                            score_exact(prepared, outcome)
+                        stress(home_fitted)
+                        verified_plans.extend([*home_seeds, *home_fitted])
+
                     verified_candidates = [p[0] for p in verified_plans]
                     expand_late = False
                 else:
@@ -5487,6 +5623,10 @@ def _submit_bots(
                 best_candidate = empirical_candidate
 
             if best_candidate is not None:
+                if best_candidate.get('home_portfolio'):
+                    agent_plan = dict(best_candidate['route_agent_plan'])
+                    agent_cost = sum(max(0, delta) * add_agent_cost for delta, _ in agent_plan.values())
+                    selected = [i for i, (_, count) in agent_plan.items() if count > 0]
                 chosen_predicted_profit = float(best_candidate.get("predicted_profit", 0.0))
                 chosen_risk_profit = float(best_candidate.get("risk_profit", chosen_predicted_profit))
                 chosen_sold = float(best_candidate.get("predicted_sold", 0.0))
