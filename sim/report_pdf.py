@@ -19,6 +19,22 @@ CITY_NAMES = {
     "南京": "Nanjing",
     "宁波": "Ningbo",
     "上海": "Shanghai",
+    "北京": "Beijing",
+    "青岛": "Qingdao",
+    "东京": "Tokyo",
+    "首尔": "Seoul",
+    "河内": "Hanoi",
+    "雅加达": "Jakarta",
+    "马尼拉": "Manila",
+    "伊斯坦布尔": "Istanbul",
+    "伦敦": "London",
+    "巴黎": "Paris",
+    "柏林": "Berlin",
+    "米兰": "Milan",
+    "马德里": "Madrid",
+    "莫斯科": "Moscow",
+    "纽约": "New York",
+    "洛杉矶": "Los Angeles",
 }
 
 

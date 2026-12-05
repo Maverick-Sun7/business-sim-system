@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from io import BytesIO
+import json
+from pathlib import Path
 import unittest
 
+from sim import report_pdf
 from sim.report_pdf import build_round_report_pdf
 
 try:
@@ -70,6 +73,18 @@ def sample_markets() -> list[dict]:
     ]
 
 
+class BundledCityNamesTest(unittest.TestCase):
+    def test_every_bundled_kds_city_has_an_english_name(self):
+        presets = Path(report_pdf.__file__).with_name("kds_presets")
+        cities = {
+            str(market["city"])
+            for preset in sorted(presets.glob("*.json"))
+            for market in json.loads(preset.read_text(encoding="utf-8"))["markets"]
+        }
+        self.assertTrue(cities)
+        self.assertEqual(sorted(cities - set(report_pdf.CITY_NAMES)), [])
+
+
 @unittest.skipIf(PdfReader is None, "pypdf is needed for report PDF verification")
 class OfficialReportPDFTest(unittest.TestCase):
     def build(self) -> tuple[bytes, PdfReader]:
@@ -99,6 +114,21 @@ class OfficialReportPDFTest(unittest.TestCase):
         positions.insert(5, text.index("\nSales\n", positions[4]))
         self.assertEqual(positions, sorted(positions))
         self.assertLess(text.index("Tax deduction"), text.index("Project bonus"))
+
+    def test_international_city_names_are_not_replaced_by_question_marks(self):
+        report = sample_report()
+        report["sales"][0]["city"] = "东京"
+        markets = sample_markets()
+        for market, city in zip(markets, ("东京", "青岛", "洛杉矶")):
+            market["city"] = city
+        pdf = build_round_report_pdf(
+            {"code": "C01", "name": "Test", "home_city": "东京"},
+            3, report, 2, markets,
+        )
+        text = PdfReader(BytesIO(pdf)).pages[0].extract_text()
+        for heading in ("Market Report - Tokyo", "Market Report - Qingdao", "Market Report - Los Angeles"):
+            self.assertIn(heading, text)
+        self.assertNotIn("?", text)
 
     def test_hidden_research_mechanics_are_not_exported(self):
         _, reader = self.build()
